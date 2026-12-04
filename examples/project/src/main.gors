@@ -1,0 +1,6 @@
+import t "text/text.gors"
+
+fn main() {
+    println(t::shout("hello"));
+    println(t::repeat("ab", 3));
+}

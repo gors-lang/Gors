@@ -1,0 +1,14 @@
+// A vendored dependency. Only pub declarations are visible to importers.
+pub fn shout(s: string) -> string {
+    return s + "!"
+}
+
+pub fn repeat(s: string, times: int) -> string {
+    let mut out = "";
+    let mut i = 0;
+    while i < times {
+        out = out + s;
+        i = i + 1;
+    }
+    return out
+}

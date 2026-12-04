@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Projects: a `gors.toml` manifest declares vendored dependencies, and
+  `gors.lock` pins a SHA-256 of each dependency's `.gors` files. An import whose
+  first path segment is a dependency alias resolves inside it, so a project no
+  longer has to spell out paths relative to every importing file. `gors mod
+  init` and `gors mod update` write the manifest and the lock.
 - Added `Box<T>`, a single-owner heap cell, so a type can refer to itself:
   `struct Node { value: int, next: Option<Box<Node>> }`. `box(value)` allocates,
   `unbox(cell)` consumes the cell and returns the value, and `*cell` names the

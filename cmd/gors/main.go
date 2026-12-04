@@ -15,6 +15,8 @@ import (
 
 	"gors/internal/compiler"
 	"gors/internal/diagnostic"
+	"gors/internal/parser"
+	"gors/internal/sema"
 	"gors/internal/version"
 )
 
@@ -42,6 +44,8 @@ func main() {
 		os.Exit(runCmd(args, true))
 	case "emit":
 		os.Exit(emitCmd(args))
+	case "mod":
+		os.Exit(modCmd(args))
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -58,11 +62,17 @@ usage:
   gors run   <file.gors> [--backend c|go] [-- args...]   compile and run
   gors build <file.gors> [-o out]           compile to a native binary
   gors emit  <file.gors> [--backend c|go]   print generated source
+  gors mod init [dir]                    write gors.toml for a new project
+  gors mod update [dir]                  rewrite gors.lock from dependency contents
   gors --version                         print compiler version
 
 backends:
   c   native code via gcc/clang -O2, no runtime, no GC (default when found)
   go  Go source, fast compile, GC runtime
+
+imports:
+  import alias "path.gors"               relative to the importing file
+  import alias "dep/path.gors"           resolved inside dependency "dep" from gors.toml
 `)
 }
 
@@ -115,6 +125,43 @@ func findCC() string {
 		}
 	}
 	return ""
+}
+
+func modCmd(args []string) int {
+	if len(args) < 1 {
+		usage()
+		return 2
+	}
+	dir := "."
+	if len(args) > 1 {
+		dir = args[1]
+	}
+	switch args[0] {
+	case "init":
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		path, err := compiler.WriteManifest(abs, filepath.Base(abs), "0.1.0")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "wrote %s\n", path)
+		return 0
+	case "update":
+		path, err := compiler.UpdateLock(dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "wrote %s\n", path)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown mod command %q\n", args[0])
+		return 2
+	}
 }
 
 func emitCmd(args []string) int {
@@ -246,7 +293,14 @@ func compileGo(src, dir, bin string) error {
 
 func printErrors(path, source string, errs []error) {
 	for _, e := range errs {
-		fmt.Fprint(os.Stderr, diagnostic.Format(path, source, e))
+		switch e.(type) {
+		case *compiler.SourceError, *parser.Error, *sema.Error:
+			fmt.Fprint(os.Stderr, diagnostic.Format(path, source, e))
+		default:
+			// Project-level failures such as a stale lock file already name
+			// the file they concern.
+			fmt.Fprintln(os.Stderr, e)
+		}
 	}
 }
 

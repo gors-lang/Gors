@@ -41,6 +41,27 @@ Functions, structs, and methods are private by default. `pub` makes a declaratio
 
 Modules contain declarations and imports. Loading one does not execute code. Diagnostics for an imported file include its source text.
 
+### Projects and dependencies
+
+A project is a directory with a `gors.toml` manifest. A file outside such a directory keeps working with file-relative imports; the manifest only adds named dependencies.
+
+```toml
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+text = "vendor/text"
+```
+
+An import path whose first segment is a dependency alias resolves inside that dependency:
+
+```rust
+import t "text/text.gors"
+```
+
+`gors mod init [dir]` writes a manifest and `gors mod update` rewrites `gors.lock`. The lock records a SHA-256 of every dependency's `.gors` files. The first build of a project writes the lock; a later build fails when a dependency changed, so a build either matches the locked contents or asks for `gors mod update`. Dependencies are vendored: nothing is downloaded, and a dependency is committed with the project.
+
 The entry file's `main` takes either zero parameters or one `[]string` parameter. This parameter owns the command-line arguments. It excludes the executable name and is empty when no arguments are supplied. With `gors run`, pass program arguments after `--`. On Windows, the C backend receives arguments in the C runtime's encoding.
 
 `main` may return an `int`. The low eight bits become the process exit status. A `main` with no return value exits with status 0.

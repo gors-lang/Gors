@@ -33,12 +33,20 @@ type loader struct {
 	modules  map[string]*module
 	visiting map[string]bool
 	order    []*module
+	// deps maps a manifest dependency alias to its directory. An import path
+	// whose first segment is an alias resolves inside that directory.
+	deps map[string]string
 }
 
 // CompileFile links explicit local imports and compiles the entry point.
-// Imports are relative to the importing file, never downloaded or searched on PATH.
+// Imports are relative to the importing file, never downloaded or searched on
+// PATH. A project manifest may map the first path segment to a dependency.
 func CompileFile(path string, backend Backend) (string, []error) {
-	l := &loader{modules: map[string]*module{}, visiting: map[string]bool{}}
+	deps, derr := projectDeps(path)
+	if derr != nil {
+		return "", []error{derr}
+	}
+	l := &loader{modules: map[string]*module{}, visiting: map[string]bool{}, deps: deps}
 	entry, err := l.load(path, true)
 	if err != nil {
 		return "", []error{err}
@@ -123,7 +131,7 @@ func (l *loader) load(path string, entry bool) (*module, error) {
 		if filepath.IsAbs(im.Path) || filepath.Ext(im.Path) != ".gors" {
 			return nil, fail("import path must be a relative .gors file")
 		}
-		child, err := l.load(filepath.Join(filepath.Dir(path), filepath.FromSlash(im.Path)), false)
+		child, err := l.load(l.resolveImport(path, im.Path), false)
 		if err != nil {
 			if _, source := err.(*SourceError); source {
 				return nil, err
@@ -135,6 +143,17 @@ func (l *loader) load(path string, entry bool) (*module, error) {
 	l.visiting[path] = false
 	l.order = append(l.order, m)
 	return m, nil
+}
+
+// resolveImport maps an import path to a file. A path that starts with a
+// declared dependency alias is resolved inside that dependency.
+func (l *loader) resolveImport(from, rel string) string {
+	if first, rest, ok := strings.Cut(rel, "/"); ok {
+		if dir, found := l.deps[first]; found {
+			return filepath.Join(dir, filepath.FromSlash(rest))
+		}
+	}
+	return filepath.Join(filepath.Dir(from), filepath.FromSlash(rel))
 }
 
 func (m *module) resolve() error {

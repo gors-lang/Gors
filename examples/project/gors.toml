@@ -1,0 +1,7 @@
+[package]
+name = "project-demo"
+version = "0.1.0"
+
+# Import paths that start with a dependency alias resolve inside it:/n#   import t "text/text.gors"
+[dependencies]
+text = "vendor/text"
