@@ -74,7 +74,9 @@ fn main() {
 | `gors`, written in Go | C23 and Go backends, file modules, structs and methods, `Option`, `Result`, and ownership checks |
 | `gors-bootstrap`, written in GoRs | A self-hosting lexer, parser, type checker, and C23 emitter. Its subset includes file modules, structs, methods, slices, references, `Option`, `Result`, and `?` |
 
-The bootstrap compiler can build its own sources and the bundled examples listed below with GCC. Import paths are normalized lexically. The bootstrap supports shared local references, mutable reference arguments, and by-value struct and slice payloads in `Option` and `Result`. On the development branch it also emits C23 for decimal `float` literals, arithmetic, comparisons, and `[]float`. It checks moves and borrow conflicts at the level of the root binding, including across call arguments and while a local shared reference is live. Returned references and local mutable reference bindings are still outside the bootstrap subset. [Bootstrap sources](bootstrap/)
+The bootstrap compiler can build its own sources and the bundled examples listed below with GCC. Import paths are normalized lexically. The bootstrap supports shared and mutable local references, returned references with lifetime elision, mutable reference arguments, and by-value struct and slice payloads in `Option` and `Result`. On the development branch it also emits C23 for decimal `float` literals, arithmetic, comparisons, and `[]float`. It checks moves and borrow conflicts at the level of the root binding, including across call arguments and while a local reference is live. [Bootstrap sources](bootstrap/)
+
+The bootstrap is a seed for self-hosting, not a second full implementation: nested patterns, `Box`, and the standard-library builtins live in the Go compiler only, and the bootstrap sources do not use them. The Go compiler is the reference for the language.
 
 ## Reproduce the self-build
 

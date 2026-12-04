@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The bootstrap compiler accepts returned references with lifetime elision and
+  local mutable reference bindings, so the self-hosting seed covers the
+  reference subset the README used to exclude. A test pins the behaviour.
 - Standard library builtins, identical on both backends: `trim`, `contains`,
   `starts_with`, `ends_with`, `to_upper`, `to_lower`, `replace`, `split`,
   `join`, `parse_int`, `int_to_string`, `abs`, `min`, `max`, `sqrt`, `floor`,

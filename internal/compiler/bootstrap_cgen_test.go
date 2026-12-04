@@ -48,6 +48,24 @@ func TestBootstrapCEmitter(t *testing.T) {
 			fn main() { assert(test(), message()); println("running") }
 		`), "condition\nmessage\nrunning\n", "", 0, nil},
 		{"assert failure", write("assert failure", `fn main() { assert(false, "check failed"); println("unreachable") }`), "", "gors: assertion failed: check failed\n", 1, nil},
+		{"returned references and local mutable references", write("returned references", `
+			struct Point { x: int, y: int }
+			fn (p: &Point) get_x() -> &int { return &p.x }
+			fn first(xs: &[]int) -> &int { return &xs[0] }
+			fn bump(x: &mut int) { *x = *x + 1 }
+			fn main() {
+				let p = Point { x: 3, y: 4 }
+				let r = p.get_x()
+				println(*r)
+				let xs = [10, 20, 30]
+				let f = first(&xs)
+				println(*f)
+				let mut n = 5
+				let m = &mut n
+				bump(m)
+				println(n)
+			}
+		`), "3\n10\n6\n", "", 0, nil},
 		{"ownership control flow", write("ownership control flow", `
 			fn take(xs: []int) {}
 			fn size(xs: &[]int) -> int { return len(*xs) }
