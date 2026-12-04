@@ -21,7 +21,7 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
 
 	g.line("package main")
 	g.line("")
-	g.line("import (\"fmt\"; \"os\"; \"strconv\")")
+	g.line("import (\"fmt\"; \"os\"; \"strconv\"; \"strings\"; \"sort\"; \"math\")")
 	mono := sema.MonoTypes(info)
 	if info.UsesNativeC {
 		g.line("import (\"os/exec\"; \"path/filepath\"; \"runtime\")")
@@ -38,6 +38,32 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
 	// Match the C backend's checked-index diagnostic and exit status.
 	g.out.WriteString(`func __gors_box[T any](v T) *T {
     return &v
+}
+
+func __gors_abs(v int64) int64 {
+    if v < 0 {
+        return -v
+    }
+    return v
+}
+
+func __gors_min(a, b int64) int64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func __gors_max(a, b int64) int64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func __gors_file_exists(path string) bool {
+    _, err := os.Stat(path)
+    return err == nil
 }
 
 func __gors_index[T any](xs []T, i int64) int64 {
@@ -112,8 +138,7 @@ func __gors_string_slice(s string, low, high int64) string {
 `)
 		}
 		if sema.MonoName(t) == "Result_bool_str" {
-			g.out.WriteString(`func __gors_write_text(path, text string) Result_bool_str {
-    failure := Result_bool_str{err: "could not write file"}
+			g.out.WriteString(`func __gors_write_text(path, text string) Result_bool_str {    failure := Result_bool_str{err: "could not write file"}
     if path == "" {
         return failure
     }
@@ -131,6 +156,61 @@ func __gors_string_slice(s string, low, high int64) string {
 }
 
 `)
+			g.out.WriteString(`func __gors_remove_file(path string) Result_bool_str {
+    if err := os.Remove(path); err != nil {
+        return Result_bool_str{err: "could not remove file"}
+    }
+    return Result_bool_str{ok: true, val: true}
+}
+
+`)
+		}
+		if sema.MonoName(t) == "Result_int64_str" {
+			g.out.WriteString(`func __gors_parse_int(s string) Result_int64_str {
+    v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+    if err != nil {
+        return Result_int64_str{err: "not an integer"}
+    }
+    return Result_int64_str{ok: true, val: v}
+}
+
+`)
+		}
+		if sema.MonoName(t) == "Result_str_str" {
+			g.out.WriteString(`func __gors_read_text(path string) Result_str_str {
+    data, err := os.ReadFile(path)
+    if err != nil {
+        return Result_str_str{err: "could not read file"}
+    }
+    return Result_str_str{ok: true, val: string(data)}
+}
+
+`)
+		}
+		if sema.MonoName(t) == "Option_str" {
+			g.out.WriteString(`func __gors_env_var(name string) Option_str {
+    value, ok := os.LookupEnv(name)
+    if !ok {
+        return Option_str{}
+    }
+    return Option_str{some: true, val: value}
+}
+
+`)
+		}
+		if sema.MonoName(t) == "Slice_int64" {
+			g.out.WriteString(`func __gors_sort_ints(xs *[]int64) {
+    sort.Slice(*xs, func(i, j int) bool { return (*xs)[i] < (*xs)[j] })
+}
+
+`)
+		}
+		if sema.MonoName(t) == "Slice_str" {
+			g.out.WriteString(`func __gors_sort_strings(xs *[]string) {
+    sort.Strings(*xs)
+}
+
+`)
 		}
 	}
 	if info.UsesNativeC {
@@ -140,9 +220,13 @@ func __gors_string_slice(s string, low, high int64) string {
 		g.genFunc(fn)
 	}
 
-	// fmt and strconv are always imported; keep them referenced even if unused.
+	// The prelude imports are always present; keep them referenced even when a
+	// program does not use them.
 	g.line("var _ = fmt.Println")
 	g.line("var _ = strconv.FormatFloat")
+	g.line("var _ = strings.TrimSpace")
+	g.line("var _ = sort.Ints")
+	g.line("var _ = math.Sqrt")
 
 	return g.out.String(), nil
 }
@@ -745,6 +829,9 @@ func (g *gen) rawExpr(e ast.Expr) string {
 
 func (g *gen) call(ex *ast.Call) string {
 	if id, ok := ex.Fn.(*ast.Ident); ok {
+		if _, isUser := g.info.Funcs[id.Name]; isUser {
+			return g.expr(ex.Fn) + "(" + g.args(ex.Args) + ")"
+		}
 		switch id.Name {
 		case "Some":
 			rt, ok := g.info.ExprTypes[ex].(*sema.OptionT)
@@ -805,6 +892,56 @@ func (g *gen) call(ex *ast.Call) string {
 				return "/* box */"
 			}
 			return "__gors_box[" + goType(bt.Elem) + "](" + g.expr(ex.Args[0]) + ")"
+		case "trim":
+			return "strings.TrimSpace(" + g.expr(ex.Args[0]) + ")"
+		case "contains":
+			return "strings.Contains(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "starts_with":
+			return "strings.HasPrefix(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "ends_with":
+			return "strings.HasSuffix(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "to_upper":
+			return "strings.ToUpper(" + g.expr(ex.Args[0]) + ")"
+		case "to_lower":
+			return "strings.ToLower(" + g.expr(ex.Args[0]) + ")"
+		case "replace":
+			return "strings.ReplaceAll(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ", " + g.expr(ex.Args[2]) + ")"
+		case "split":
+			return "strings.Split(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "join":
+			return "strings.Join(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "parse_int":
+			return "__gors_parse_int(" + g.expr(ex.Args[0]) + ")"
+		case "int_to_string":
+			return "strconv.FormatInt(" + g.expr(ex.Args[0]) + ", 10)"
+		case "abs":
+			return "__gors_abs(" + g.expr(ex.Args[0]) + ")"
+		case "min":
+			return "__gors_min(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "max":
+			return "__gors_max(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "sqrt":
+			return "math.Sqrt(" + g.expr(ex.Args[0]) + ")"
+		case "floor":
+			return "math.Floor(" + g.expr(ex.Args[0]) + ")"
+		case "ceil":
+			return "math.Ceil(" + g.expr(ex.Args[0]) + ")"
+		case "pow":
+			return "math.Pow(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "file_exists":
+			return "__gors_file_exists(" + g.expr(ex.Args[0]) + ")"
+		case "read_text":
+			return "__gors_read_text(" + g.expr(ex.Args[0]) + ")"
+		case "remove_file":
+			return "__gors_remove_file(" + g.expr(ex.Args[0]) + ")"
+		case "env_var":
+			return "__gors_env_var(" + g.expr(ex.Args[0]) + ")"
+		case "exit":
+			return "func() int64 { os.Exit(int(" + g.expr(ex.Args[0]) + ")); return 0 }()"
+		case "sort_ints":
+			return "__gors_sort_ints(" + g.expr(ex.Args[0]) + ")"
+		case "sort_strings":
+			return "__gors_sort_strings(" + g.expr(ex.Args[0]) + ")"
 		case "unbox":
 			return "*(" + g.expr(ex.Args[0]) + ")"
 

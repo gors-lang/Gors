@@ -160,6 +160,31 @@ func TestBackendExecution(t *testing.T) {
  fn consume(ok: bool) -> string { match choose(ok) { Err(e) => { return e }, Ok(v) => { return v } } }
  fn main() { println(consume(true)); println(consume(false)) }`, "yes\nno\n", false},
 		{"match wildcard binding", `fn main() { match Some("drop") { Some(_) => {}, None => {} }; let r: Result<string,string> = Err("drop"); match r { Ok(_) => {}, Err(_) => {} } }`, "", false},
+		{"stdlib strings and math", `fn main() {
+	println(trim("  hi  "));
+	println(to_upper("abc"), to_lower("ABC"));
+	println(contains("hello", "ell"), starts_with("hello", "he"), ends_with("hello", "lo"));
+	println(replace("a-b-c", "-", "+"));
+	let parts = split("one,two,three", ",");
+	println(len(parts), join(parts, "|"));
+	match parse_int("42") {
+		Ok(n) => { println(n + 1) },
+		Err(e) => { println("error", e) },
+	};
+	match parse_int("x") {
+		Ok(n) => { println(n) },
+		Err(e) => { println("error:", e) },
+	};
+	println(int_to_string(7) + "!");
+	println(abs(-4), min(2, 9), max(2, 9));
+	println(sqrt(9.0), floor(2.9), ceil(2.1), pow(2.0, 5.0));
+	let mut xs = [3, 1, 2];
+	sort_ints(&mut xs);
+	println(xs[0], xs[1], xs[2]);
+	let mut names = ["pear", "apple"];
+	sort_strings(&mut names);
+	println(names[0], names[1]);
+}`, "hi\nABC abc\ntrue true true\na+b+c\n3 one|two|three\n43\nerror: not an integer\n7!\n4 2 9\n3 2 3 32\n1 2 3\napple pear\n", false},
 		{"box recursive list", `struct Node { value: int, next: Option<Box<Node>> }
 fn cons(head: Option<Box<Node>>, value: int) -> Option<Box<Node>> {
 	return Some(box(Node { value: value, next: head }));
@@ -411,6 +436,26 @@ fn main() { assert(test(), message()); println("running") }`, "condition\nmessag
 			}
 		}`, "could not read file\n", true},
 	)
+	textPath := strconv.Quote(filepath.ToSlash(filepath.Join(t.TempDir(), "note.txt")))
+	cases = append(cases, executionCase{"stdlib files", `fn main() -> int {
+	let path = ` + textPath + `
+	if file_exists(path) { eprintln("unexpected file"); return 1 }
+	match write_text(path, "line one\nline two") {
+		Ok(_) => {},
+		Err(msg) => { eprintln(msg); return 1 },
+	};
+	if !file_exists(path) { eprintln("missing file"); return 1 }
+	match read_text(path) {
+		Ok(text) => { println(text) },
+		Err(msg) => { eprintln(msg); return 1 },
+	};
+	match remove_file(path) {
+		Ok(_) => {},
+		Err(msg) => { eprintln(msg); return 1 },
+	};
+	println(file_exists(path));
+	return 0
+}`, "line one\nline two\nfalse\n", false})
 	for _, ex := range []struct{ name, want string }{
 		{"hello", "hello from GoRs\n"}, {"structs", "25\n4\n5\n"}, {"methods", "25\n4\n5\n"},
 		{"option", "10\nnone\n"}, {"result", "2\nempty input\n"}, {"slices", "4\n10\n4\n40\n99\n"},

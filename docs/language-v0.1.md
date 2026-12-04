@@ -79,6 +79,29 @@ The entry file's `main` takes either zero parameters or one `[]string` parameter
 - `eprintln(...)` writes its arguments and a newline to stderr.
 - `bytes_to_string(values)` borrows a `[]int` and returns its bytes as a string. Each element must be in the range 1 through 255. An invalid byte exits with status 1.
 
+### Standard library
+
+These builtins borrow their arguments; none of them consumes a value. A user declaration with the same name wins over the builtin.
+
+| Function | Result |
+| --- | --- |
+| `trim(s)` | `string` without leading and trailing whitespace |
+| `contains(s, sub)`, `starts_with(s, prefix)`, `ends_with(s, suffix)` | `bool` |
+| `to_upper(s)`, `to_lower(s)` | `string` |
+| `replace(s, from, to)` | `string` with every occurrence replaced |
+| `split(s, sep)` | `[]string`; an empty separator yields one element |
+| `join(parts, sep)` | `string` |
+| `parse_int(s)` | `Result<int, string>`; trailing characters are an error |
+| `int_to_string(n)` | `string` |
+| `abs(n)`, `min(a, b)`, `max(a, b)` | `int` |
+| `sqrt(x)`, `floor(x)`, `ceil(x)`, `pow(base, exp)` | `float` |
+| `file_exists(path)` | `bool` |
+| `read_text(path)` | `Result<string, string>` |
+| `remove_file(path)` | `Result<bool, string>` |
+| `env_var(name)` | `Option<string>` |
+| `exit(code)` | never returns |
+| `sort_ints(&mut xs)`, `sort_strings(&mut xs)` | sorts in place |
+
 ## Types and expressions
 
 GoRs supports 64-bit `int` and `float`, `bool`, `string`, structs, `[]T`, `Option<T>`, `Result<T, E>`, `Box<T>`, and local references `&T` and `&mut T`.

@@ -881,6 +881,28 @@ func (b *borrowChecker) checkCall(c *ast.Call) {
 				b.borrowRead(a)
 			}
 			return
+		case "sort_ints", "sort_strings":
+			if len(c.Args) == 1 {
+				if addr, ok := c.Args[0].(*ast.AddrOf); ok {
+					b.checkPlace(addr.X)
+					b.borrowPlace(addr.X, true, addr.At, "")
+				} else {
+					b.checkExpr(c.Args[0], false)
+					b.borrowPlace(c.Args[0], true, c.Args[0].Pos(), "")
+				}
+			}
+			return
+		}
+		if _, isUser := b.info.Funcs[id.Name]; !isUser {
+			if _, ok := StdlibSigFor(id.Name); ok {
+				// Standard-library calls borrow their arguments: trim(s) must
+				// not consume s.
+				for _, a := range c.Args {
+					b.checkExpr(a, false)
+					b.borrowRead(a)
+				}
+				return
+			}
 		}
 		sig, ok := b.info.Funcs[id.Name]
 		if !ok {

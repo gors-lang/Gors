@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Standard library builtins, identical on both backends: `trim`, `contains`,
+  `starts_with`, `ends_with`, `to_upper`, `to_lower`, `replace`, `split`,
+  `join`, `parse_int`, `int_to_string`, `abs`, `min`, `max`, `sqrt`, `floor`,
+  `ceil`, `pow`, `file_exists`, `read_text`, `remove_file`, `env_var`, `exit`,
+  `sort_ints`, and `sort_strings`. They borrow their arguments, and a user
+  declaration with the same name takes precedence over the builtin.
 - Projects: a `gors.toml` manifest declares vendored dependencies, and
   `gors.lock` pins a SHA-256 of each dependency's `.gors` files. An import whose
   first path segment is a dependency alias resolves inside it, so a project no

@@ -1501,6 +1501,32 @@ func (c *checker) checkCall(ex *ast.Call) Type {
 				}
 			}
 			return Int
+
+		default:
+			// A user declaration wins over a builtin of the same name.
+			if _, isUser := c.info.Funcs[id.Name]; isUser {
+				break
+			}
+			if sig, ok := StdlibSigFor(id.Name); ok {
+				if len(ex.Args) != len(sig.Params) {
+					c.errf("E190", ex.At, "%s expects %d argument(s), got %d", id.Name, len(sig.Params), len(ex.Args))
+					for _, a := range ex.Args {
+						c.checkExpr(a)
+					}
+					return sig.Ret
+				}
+				for i, a := range ex.Args {
+					at := c.checkExprExpected(a, sig.Params[i])
+					if at == nil {
+						continue
+					}
+					if !assignable(sig.Params[i], at) {
+						c.errf("E190", a.Pos(), "argument %d of %s expects %s, got %s",
+							i+1, id.Name, sig.Params[i].String(), at.String())
+					}
+				}
+				return sig.Ret
+			}
 		}
 	}
 
@@ -1574,7 +1600,8 @@ func isBuiltin(name string) bool {
 	case "println", "print", "eprintln", "assert", "len", "read_bytes", "write_text", "bytes_to_string", "native_c", "box", "unbox":
 		return true
 	}
-	return false
+	_, ok := StdlibSigFor(name)
+	return ok
 }
 
 func IsPlace(e ast.Expr) bool {

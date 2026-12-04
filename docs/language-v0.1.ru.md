@@ -81,6 +81,30 @@ fn main() {
 Глобальных переменных и кода на уровне модуля нет. Загрузка модулей не выполняет
 код. Ошибки в импортированном файле показываются вместе с его исходным текстом.
 
+### Стандартная библиотека
+
+Эти встроенные функции заимствуют аргументы и ничего не потребляют. Объявление
+пользователя с тем же именем имеет приоритет над встроенной функцией.
+
+| Функция | Результат |
+| --- | --- |
+| `trim(s)` | `string` без ведущих и хвостовых пробелов |
+| `contains(s, sub)`, `starts_with(s, prefix)`, `ends_with(s, suffix)` | `bool` |
+| `to_upper(s)`, `to_lower(s)` | `string` |
+| `replace(s, from, to)` | `string` со всеми заменами |
+| `split(s, sep)` | `[]string`; пустой разделитель даёт один элемент |
+| `join(parts, sep)` | `string` |
+| `parse_int(s)` | `Result<int, string>`; хвостовые символы — ошибка |
+| `int_to_string(n)` | `string` |
+| `abs(n)`, `min(a, b)`, `max(a, b)` | `int` |
+| `sqrt(x)`, `floor(x)`, `ceil(x)`, `pow(base, exp)` | `float` |
+| `file_exists(path)` | `bool` |
+| `read_text(path)` | `Result<string, string>` |
+| `remove_file(path)` | `Result<bool, string>` |
+| `env_var(name)` | `Option<string>` |
+| `exit(code)` | не возвращает управление |
+| `sort_ints(&mut xs)`, `sort_strings(&mut xs)` | сортировка на месте |
+
 ### Проекты и зависимости
 
 Проект — это каталог с манифестом `gors.toml`. Файл вне такого каталога

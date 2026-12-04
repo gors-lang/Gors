@@ -26,6 +26,8 @@ const prelude = `#include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
+#include <errno.h>
 
 typedef char* gors_str;
 
@@ -113,6 +115,104 @@ static void* gors_realloc(void* p, size_t n) {
 
 [[maybe_unused]] static int gors_str_eq(gors_str a, gors_str b) {
     return strcmp(a, b) == 0;
+}
+
+// --- standard library: strings, math, environment ---
+
+[[maybe_unused]] static gors_str gors_str_range(const char* s, size_t n) {
+    char* p = (char*)gors_malloc(n + 1);
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+[[maybe_unused]] static gors_str gors_trim(gors_str s) {
+    size_t n = strlen(s), a = 0, b = n;
+    while (a < b && isspace((unsigned char)s[a])) a++;
+    while (b > a && isspace((unsigned char)s[b - 1])) b--;
+    return gors_str_range(s + a, b - a);
+}
+
+[[maybe_unused]] static bool gors_contains(gors_str s, gors_str sub) {
+    return strstr(s, sub) != 0;
+}
+
+[[maybe_unused]] static bool gors_starts_with(gors_str s, gors_str p) {
+    return strncmp(s, p, strlen(p)) == 0;
+}
+
+[[maybe_unused]] static bool gors_ends_with(gors_str s, gors_str p) {
+    size_t n = strlen(s), m = strlen(p);
+    if (m > n) return false;
+    return strcmp(s + n - m, p) == 0;
+}
+
+[[maybe_unused]] static gors_str gors_case(gors_str s, bool upper) {
+    size_t n = strlen(s);
+    char* p = (char*)gors_malloc(n + 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        p[i] = (char)(upper ? toupper(c) : tolower(c));
+    }
+    p[n] = '\0';
+    return p;
+}
+
+[[maybe_unused]] static gors_str gors_replace(gors_str s, gors_str from, gors_str to) {
+    size_t n = strlen(s), fn = strlen(from), tn = strlen(to);
+    if (fn == 0) return gors_str_range(s, n);
+    size_t count = 0;
+    for (const char* p = s; (p = strstr(p, from)) != 0; p += fn) count++;
+    char* out = (char*)gors_malloc(n + count * tn - count * fn + 1);
+    char* w = out;
+    const char* r = s;
+    const char* hit;
+    while ((hit = strstr(r, from)) != 0) {
+        size_t chunk = (size_t)(hit - r);
+        memcpy(w, r, chunk);
+        w += chunk;
+        memcpy(w, to, tn);
+        w += tn;
+        r = hit + fn;
+    }
+    size_t tail = strlen(r);
+    memcpy(w, r, tail);
+    w[tail] = '\0';
+    return out;
+}
+
+[[maybe_unused]] static gors_str gors_int_to_string(int64_t v) {
+    char buf[32];
+    snprintf(buf, sizeof buf, "%lld", (long long)v);
+    return gors_str_new(buf);
+}
+
+[[maybe_unused]] static int64_t gors_abs(int64_t v) { return v < 0 ? -v : v; }
+[[maybe_unused]] static int64_t gors_min(int64_t a, int64_t b) { return a < b ? a : b; }
+[[maybe_unused]] static int64_t gors_max(int64_t a, int64_t b) { return a > b ? a : b; }
+
+[[maybe_unused]] static bool gors_file_exists(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+[[maybe_unused]] static void gors_sort_ints(int64_t* data, int64_t len) {
+    for (int64_t i = 1; i < len; i++) {
+        int64_t v = data[i], j = i - 1;
+        while (j >= 0 && data[j] > v) { data[j + 1] = data[j]; j--; }
+        data[j + 1] = v;
+    }
+}
+
+[[maybe_unused]] static void gors_sort_strings(gors_str* data, int64_t len) {
+    for (int64_t i = 1; i < len; i++) {
+        gors_str v = data[i];
+        int64_t j = i - 1;
+        while (j >= 0 && strcmp(data[j], v) > 0) { data[j + 1] = data[j]; j--; }
+        data[j + 1] = v;
+    }
 }
 
 static inline void gors_bounds(int64_t i, int64_t n) {
@@ -268,6 +368,19 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
 		}
 		if sema.MonoName(t) == "Result_bool_str" {
 			g.out.WriteString(fileWriteRuntime)
+			g.out.WriteString(removeFileRuntime)
+		}
+		if sema.MonoName(t) == "Slice_str" {
+			g.out.WriteString(stringSliceRuntime)
+		}
+		if sema.MonoName(t) == "Result_int64_str" {
+			g.out.WriteString(parseIntRuntime)
+		}
+		if sema.MonoName(t) == "Result_str_str" {
+			g.out.WriteString(readTextRuntime)
+		}
+		if sema.MonoName(t) == "Option_str" {
+			g.out.WriteString(envRuntime)
 		}
 	}
 	if info.UsesNativeC {
@@ -1730,6 +1843,9 @@ func (g *gen) strOperand(e ast.Expr) string {
 
 func (g *gen) call(ex *ast.Call) string {
 	if id, ok := ex.Fn.(*ast.Ident); ok {
+		if _, isUser := g.info.Funcs[id.Name]; isUser {
+			return mangle(callName(ex.Fn)) + "(" + g.args(ex.Args) + ")"
+		}
 		switch id.Name {
 		case "Some":
 			rt, ok := g.info.ExprTypes[ex].(*sema.OptionT)
@@ -1799,6 +1915,62 @@ func (g *gen) call(ex *ast.Call) string {
 				return "0"
 			}
 			return sema.MonoName(bt) + "_take(" + g.take(ex.Args[0]) + ")"
+		case "trim":
+			return "gors_trim(" + g.strOperand(ex.Args[0]) + ")"
+		case "contains":
+			return "gors_contains(" + g.strOperand(ex.Args[0]) + ", " + g.strOperand(ex.Args[1]) + ")"
+		case "starts_with":
+			return "gors_starts_with(" + g.strOperand(ex.Args[0]) + ", " + g.strOperand(ex.Args[1]) + ")"
+		case "ends_with":
+			return "gors_ends_with(" + g.strOperand(ex.Args[0]) + ", " + g.strOperand(ex.Args[1]) + ")"
+		case "to_upper":
+			return "gors_case(" + g.strOperand(ex.Args[0]) + ", true)"
+		case "to_lower":
+			return "gors_case(" + g.strOperand(ex.Args[0]) + ", false)"
+		case "replace":
+			return "gors_replace(" + g.strOperand(ex.Args[0]) + ", " + g.strOperand(ex.Args[1]) + ", " + g.strOperand(ex.Args[2]) + ")"
+		case "split":
+			return "gors_split(" + g.strOperand(ex.Args[0]) + ", " + g.strOperand(ex.Args[1]) + ")"
+		case "join":
+			return "gors_join(" + g.expr(ex.Args[0]) + ", " + g.strOperand(ex.Args[1]) + ")"
+		case "parse_int":
+			return "gors_parse_int(" + g.strOperand(ex.Args[0]) + ")"
+		case "int_to_string":
+			return "gors_int_to_string(" + g.expr(ex.Args[0]) + ")"
+		case "abs":
+			return "gors_abs(" + g.expr(ex.Args[0]) + ")"
+		case "min":
+			return "gors_min(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "max":
+			return "gors_max(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "sqrt":
+			return "sqrt(" + g.expr(ex.Args[0]) + ")"
+		case "floor":
+			return "floor(" + g.expr(ex.Args[0]) + ")"
+		case "ceil":
+			return "ceil(" + g.expr(ex.Args[0]) + ")"
+		case "pow":
+			return "pow(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+		case "file_exists":
+			return "gors_file_exists(" + g.strOperand(ex.Args[0]) + ")"
+		case "read_text":
+			return "gors_read_text(" + g.strOperand(ex.Args[0]) + ")"
+		case "remove_file":
+			return "gors_remove_file(" + g.strOperand(ex.Args[0]) + ")"
+		case "env_var":
+			return "gors_env_var(" + g.strOperand(ex.Args[0]) + ")"
+		case "exit":
+			return "exit((int)" + g.expr(ex.Args[0]) + ")"
+		case "sort_ints", "sort_strings":
+			base := g.place(ex.Args[0])
+			if addr, ok := ex.Args[0].(*ast.AddrOf); ok {
+				base = g.place(addr.X)
+			}
+			fn := "gors_sort_ints"
+			if id.Name == "sort_strings" {
+				fn = "gors_sort_strings"
+			}
+			return fn + "(" + base + ".data, " + base + ".len)"
 
 		}
 	}
@@ -2007,7 +2179,7 @@ func (g *gen) isVoidCall(e ast.Expr) bool {
 	}
 	if id, ok := call.Fn.(*ast.Ident); ok {
 		switch id.Name {
-		case "println", "print", "eprintln", "assert", "push":
+		case "println", "print", "eprintln", "assert", "push", "exit", "sort_ints", "sort_strings":
 			return true
 		}
 		if sig, ok := g.info.Funcs[id.Name]; ok {
