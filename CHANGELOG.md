@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.0.0-alpha.5
+
 - The bootstrap compiler accepts returned references with lifetime elision and
   local mutable reference bindings, so the self-hosting seed covers the
   reference subset the README used to exclude. A test pins the behaviour.

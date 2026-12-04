@@ -47,6 +47,9 @@ func build(out, cc string) error {
 		"docs/language-v0.1.md", "docs/language-v0.1.ru.md",
 		"examples/fib.gors", "examples/hello.gors", "examples/echo.gors", "examples/slices.gors",
 		"examples/wc.gors", "examples/point.gors", "examples/methods.gors", "examples/structs.gors",
+		"examples/list.gors", "examples/match_expr.gors",
+		"examples/project/gors.toml", "examples/project/gors.lock",
+		"examples/project/src/main.gors", "examples/project/vendor/text/text.gors",
 		"examples/modules/main.gors", "examples/modules/math.gors",
 	}
 	if err := filepath.WalkDir("bootstrap", func(path string, entry fs.DirEntry, err error) error {
