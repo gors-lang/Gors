@@ -136,6 +136,9 @@ func (b *borrowChecker) numberStmt(s ast.Stmt) {
 	case *ast.MatchStmt:
 		b.numberExpr(st.Value)
 		for _, arm := range st.Arms {
+			if arm.Guard != nil {
+				b.numberExpr(arm.Guard)
+			}
 			if arm.Body != nil {
 				b.numberBlock(arm.Body)
 			}
@@ -200,6 +203,9 @@ func (b *borrowChecker) numberExpr(e ast.Expr) {
 	case *ast.MatchExpr:
 		b.numberExpr(ex.Value)
 		for _, arm := range ex.Arms {
+			if arm.Guard != nil {
+				b.numberExpr(arm.Guard)
+			}
 			if arm.Body != nil {
 				b.numberBlock(arm.Body)
 			}
@@ -529,8 +535,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 		var mergedLoans []*loan
 		for _, arm := range st.Arms {
 			b.restore(before, loans)
-			bound := b.info.MatchTypes[arm]
-			b.checkMatchArm(arm, bound, false)
+			b.checkMatchArm(arm, false)
 			if ast.ExitsBlock(arm.Body) {
 				continue
 			}
@@ -586,10 +591,25 @@ func (b *borrowChecker) checkBlockWithName(blk *ast.Block, name string, t Type) 
 	b.popScope()
 }
 
-func (b *borrowChecker) checkMatchArm(arm *ast.MatchArm, bound Type, move bool) {
+func (b *borrowChecker) declarePattern(pat ast.Pattern) {
+	if pat == nil {
+		return
+	}
+	switch pt := pat.(type) {
+	case *ast.BindingPat:
+		if pt.Name != "" && pt.Name != "_" {
+			b.declare(pt.Name, &varState{typ: b.info.PatTypes[pt], mut: false})
+		}
+	case *ast.VariantPat:
+		b.declarePattern(pt.Arg)
+	}
+}
+
+func (b *borrowChecker) checkMatchArm(arm *ast.MatchArm, move bool) {
 	b.pushScope()
-	if bound != nil {
-		b.declare(arm.Name, &varState{typ: bound, mut: false})
+	b.declarePattern(arm.Pat)
+	if arm.Guard != nil {
+		b.checkExpr(arm.Guard, false)
 	}
 	if arm.Body != nil {
 		for _, s := range arm.Body.Stmts {
@@ -763,8 +783,7 @@ func (b *borrowChecker) checkExpr(e ast.Expr, moveCtx bool) {
 		var mergedLoans []*loan
 		for _, arm := range ex.Arms {
 			b.restore(before, loans)
-			bound := b.info.MatchTypes[arm]
-			b.checkMatchArm(arm, bound, moveCtx)
+			b.checkMatchArm(arm, moveCtx)
 			moved, ls := b.snapshot()
 			for name, state := range moved {
 				if old, ok := merged[name]; !ok || !old.moved {

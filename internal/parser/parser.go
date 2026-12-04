@@ -593,17 +593,52 @@ func (p *Parser) parseStructLit(name token.Token) ast.Expr {
 	return lit
 }
 
+func (p *Parser) parsePattern() ast.Pattern {
+	tok := p.cur()
+	switch tok.Type {
+	case token.IDENT:
+		p.advance()
+		if tok.Lit == "_" {
+			return &ast.WildcardPat{At: tok.Pos}
+		}
+		if p.accept(token.LPAREN) {
+			arg := p.parsePattern()
+			p.expect(token.RPAREN)
+			return &ast.VariantPat{Kind: tok.Lit, Arg: arg, At: tok.Pos}
+		}
+		switch tok.Lit {
+		case "None", "Some", "Ok", "Err":
+			return &ast.VariantPat{Kind: tok.Lit, At: tok.Pos}
+		default:
+			return &ast.BindingPat{Name: tok.Lit, At: tok.Pos}
+		}
+	case token.INT, token.FLOAT, token.STRING, token.TRUE, token.FALSE:
+		val := p.parsePrimary()
+		return &ast.LiteralPat{Value: val, At: tok.Pos}
+	case token.MINUS:
+		op := p.advance()
+		val := p.parsePrimary()
+		return &ast.LiteralPat{Value: &ast.Unary{Op: "-", X: val, At: op.Pos}, At: op.Pos}
+	default:
+		p.errorf(tok.Pos, "expected pattern, got %s", tok.Type)
+		p.advance()
+		return &ast.WildcardPat{At: tok.Pos}
+	}
+}
+
 func (p *Parser) parseMatchArms() []*ast.MatchArm {
 	p.expect(token.LBRACE)
 	var arms []*ast.MatchArm
 	for !p.check(token.RBRACE) && !p.check(token.EOF) {
 		before := p.pos
-		kind := p.expect(token.IDENT)
-		arm := &ast.MatchArm{Kind: kind.Lit, At: kind.Pos}
-		if p.accept(token.LPAREN) {
-			arm.Name = p.expect(token.IDENT).Lit
-			p.expect(token.RPAREN)
+		pat := p.parsePattern()
+		var guard ast.Expr
+		if p.accept(token.IF) {
+			p.noStructLit++
+			guard = p.parseExpr()
+			p.noStructLit--
 		}
+		arm := &ast.MatchArm{Pat: pat, Guard: guard, At: pat.Pos()}
 		p.expect(token.FATARROW)
 		if p.check(token.LBRACE) {
 			arm.Body = p.parseBlock()

@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"strconv"
 
 	"gors/internal/ast"
 	"gors/internal/token"
@@ -15,7 +16,7 @@ func Check(prog *ast.Program) (*Info, []*Error) {
 			Funcs:      map[string]*FuncSig{},
 			Methods:    map[string]map[string]*FuncSig{},
 			MethodSel:  map[ast.Expr]bool{},
-			MatchTypes: map[*ast.MatchArm]Type{},
+			PatTypes:   map[ast.Pattern]Type{},
 			IfLetTypes: map[*ast.IfLetStmt]Type{},
 			Moves:      map[ast.Expr]bool{},
 			ExprTypes:  map[ast.Expr]Type{},
@@ -583,42 +584,44 @@ func (c *checker) checkStmt(s ast.Stmt) {
 		if vt == nil {
 			return
 		}
-		variants := map[string]Type{}
-		switch t := vt.(type) {
-		case *OptionT:
-			variants["Some"] = t.Elem
-			variants["None"] = nil
-		case *ResultT:
-			variants["Ok"] = t.Ok
-			variants["Err"] = t.Err
-		default:
-			c.errf("E170", st.At, "match requires Option or Result, got %s", vt.String())
+		if !isMatchable(vt) {
+			c.errf("E170", st.At, "match requires Option, Result, or primitive type, got %s", vt.String())
 			return
 		}
+		if c.variantOnScalar(st.Arms, vt) {
+			return
+		}
+		var unguarded []ast.Pattern
 		seen := map[string]bool{}
 		for _, arm := range st.Arms {
-			bound, ok := variants[arm.Kind]
-			if !ok {
-				c.errf("E171", arm.At, "pattern %s does not belong to %s", arm.Kind, vt.String())
-				continue
+			if patternsExhaustive(unguarded, vt) {
+				c.errf("E172", arm.At, "unreachable match arm")
 			}
-			if seen[arm.Kind] {
-				c.errf("E172", arm.At, "duplicate match arm %s", arm.Kind)
+			bindings := map[string]Type{}
+			c.checkPattern(arm.Pat, vt, bindings)
+			if arm.Guard == nil {
+				key := patternKey(arm.Pat)
+				if seen[key] {
+					c.errf("E172", arm.At, "duplicate match arm %s", patternLabel(arm.Pat))
+				}
+				seen[key] = true
+				unguarded = append(unguarded, arm.Pat)
 			}
-			seen[arm.Kind] = true
-			if (bound == nil) != (arm.Name == "") {
-				c.errf("E173", arm.At, "pattern %s has an invalid binding", arm.Kind)
-				continue
+			c.pushScope()
+			for name, bt := range bindings {
+				c.declare(name, &varInfo{Type: bt, Mut: false})
 			}
-			c.info.MatchTypes[arm] = bound
-			if bound == nil {
-				c.checkBlock(arm.Body)
-			} else {
-				c.checkBlockWith(arm.Body, arm.Name, bound)
+			if arm.Guard != nil {
+				gt := c.checkExpr(arm.Guard)
+				if gt != nil && !sameType(gt, Bool) {
+					c.errf("E113", arm.Guard.Pos(), "match guard must be bool, got %s", gt.String())
+				}
 			}
+			c.checkStatements(arm.Body.Stmts)
+			c.popScope()
 		}
-		if len(seen) != 2 {
-			c.errf("E174", st.At, "non-exhaustive match: cover both variants of %s", vt.String())
+		if !patternsExhaustive(unguarded, vt) {
+			c.errf("E174", st.At, "non-exhaustive match on %s", vt.String())
 		}
 
 	case *ast.Block:
@@ -638,38 +641,39 @@ func (c *checker) checkMatchExpr(ex *ast.MatchExpr, expected Type) Type {
 	if vt == nil {
 		return nil
 	}
-	variants := map[string]Type{}
-	switch t := vt.(type) {
-	case *OptionT:
-		variants["Some"] = t.Elem
-		variants["None"] = nil
-	case *ResultT:
-		variants["Ok"] = t.Ok
-		variants["Err"] = t.Err
-	default:
-		c.errf("E170", ex.At, "match requires Option or Result, got %s", vt.String())
+	if !isMatchable(vt) {
+		c.errf("E170", ex.At, "match requires Option, Result, or primitive type, got %s", vt.String())
 		return nil
 	}
-	seen := map[string]bool{}
+	if c.variantOnScalar(ex.Arms, vt) {
+		return nil
+	}
 	var retType Type = expected
+	seen := map[string]bool{}
+	var unguarded []ast.Pattern
 	for _, arm := range ex.Arms {
-		bound, ok := variants[arm.Kind]
-		if !ok {
-			c.errf("E171", arm.At, "pattern %s does not belong to %s", arm.Kind, vt.String())
-			continue
+		if patternsExhaustive(unguarded, vt) {
+			c.errf("E172", arm.At, "unreachable match arm")
 		}
-		if seen[arm.Kind] {
-			c.errf("E172", arm.At, "duplicate match arm %s", arm.Kind)
+		bindings := map[string]Type{}
+		c.checkPattern(arm.Pat, vt, bindings)
+		if arm.Guard == nil {
+			key := patternKey(arm.Pat)
+			if seen[key] {
+				c.errf("E172", arm.At, "duplicate match arm %s", patternLabel(arm.Pat))
+			}
+			seen[key] = true
+			unguarded = append(unguarded, arm.Pat)
 		}
-		seen[arm.Kind] = true
-		if (bound == nil) != (arm.Name == "") {
-			c.errf("E173", arm.At, "pattern %s has an invalid binding", arm.Kind)
-			continue
-		}
-		c.info.MatchTypes[arm] = bound
 		c.pushScope()
-		if bound != nil {
-			c.declare(arm.Name, &varInfo{Type: bound, Mut: false})
+		for name, bt := range bindings {
+			c.declare(name, &varInfo{Type: bt, Mut: false})
+		}
+		if arm.Guard != nil {
+			gt := c.checkExpr(arm.Guard)
+			if gt != nil && !sameType(gt, Bool) {
+				c.errf("E113", arm.Guard.Pos(), "match guard must be bool, got %s", gt.String())
+			}
 		}
 		if arm.Body != nil {
 			c.checkStatements(arm.Body.Stmts)
@@ -687,8 +691,8 @@ func (c *checker) checkMatchExpr(ex *ast.MatchExpr, expected Type) Type {
 			}
 		}
 	}
-	if len(seen) != 2 {
-		c.errf("E174", ex.At, "non-exhaustive match: cover both variants of %s", vt.String())
+	if !patternsExhaustive(unguarded, vt) {
+		c.errf("E174", ex.At, "non-exhaustive match on %s", vt.String())
 	}
 	if retType == nil {
 		c.errf("E175", ex.At, "cannot infer result type of match expression")
@@ -697,6 +701,229 @@ func (c *checker) checkMatchExpr(ex *ast.MatchExpr, expected Type) Type {
 	c.info.ExprTypes[ex] = retType
 	return retType
 }
+
+// VariantPayload resolves the payload a variant pattern binds on value type t.
+// hasPayload is false for None, whose pattern takes no argument.
+func VariantPayload(t Type, kind string) (payload Type, hasPayload, ok bool) {
+	switch tt := t.(type) {
+	case *OptionT:
+		switch kind {
+		case "Some":
+			return tt.Elem, true, true
+		case "None":
+			return nil, false, true
+		}
+	case *ResultT:
+		switch kind {
+		case "Ok":
+			return tt.Ok, true, true
+		case "Err":
+			return tt.Err, true, true
+		}
+	}
+	return nil, false, false
+}
+
+// isMatchable reports whether a value of type t can be matched.
+func isMatchable(t Type) bool {
+	switch tt := t.(type) {
+	case *OptionT, *ResultT:
+		return true
+	case *Basic:
+		return tt.Name != "void"
+	}
+	return false
+}
+
+// variantOnScalar reports an error when a variant pattern is applied to a
+// primitive subject, where only literals and catch-all patterns make sense.
+func (c *checker) variantOnScalar(arms []*ast.MatchArm, t Type) bool {
+	if _, ok := t.(*Basic); !ok {
+		return false
+	}
+	for _, arm := range arms {
+		if hasVariantPattern(arm.Pat) {
+			c.errf("E170", arm.At, "match on %s requires Option or Result for variant patterns", t.String())
+			return true
+		}
+	}
+	return false
+}
+
+func hasVariantPattern(p ast.Pattern) bool {
+	switch p.(type) {
+	case *ast.VariantPat:
+		return true
+	case *ast.LiteralPat, *ast.BindingPat, *ast.WildcardPat:
+		return false
+	case nil:
+		return false
+	}
+	return false
+}
+
+// patternKey identifies patterns that match exactly the same values.
+func patternKey(p ast.Pattern) string {
+	switch pt := p.(type) {
+	case *ast.WildcardPat, *ast.BindingPat:
+		return "_"
+	case *ast.LiteralPat:
+		return "lit:" + literalKey(pt.Value)
+	case *ast.VariantPat:
+		if pt.Arg == nil {
+			return pt.Kind
+		}
+		return pt.Kind + "(" + patternKey(pt.Arg) + ")"
+	}
+	return "?"
+}
+
+func literalKey(e ast.Expr) string {
+	switch ex := e.(type) {
+	case *ast.IntLit:
+		return "int:" + strconv.FormatInt(ex.Value, 10)
+	case *ast.FloatLit:
+		return "float:" + strconv.FormatFloat(ex.Value, 'g', -1, 64)
+	case *ast.StringLit:
+		return "string:" + ex.Value
+	case *ast.BoolLit:
+		if ex.Value {
+			return "bool:true"
+		}
+		return "bool:false"
+	case *ast.Unary:
+		return "neg:" + literalKey(ex.X)
+	}
+	return "?"
+}
+
+// patternLabel names a pattern in diagnostics.
+func patternLabel(p ast.Pattern) string {
+	if v, ok := p.(*ast.VariantPat); ok {
+		return v.Kind
+	}
+	return patternKey(p)
+}
+
+// checkPattern validates p against value type t and records the types of the
+// bindings it introduces.
+func (c *checker) checkPattern(p ast.Pattern, t Type, bindings map[string]Type) {
+	switch pt := p.(type) {
+	case *ast.WildcardPat:
+		c.info.PatTypes[p] = nil
+
+	case *ast.BindingPat:
+		if pt.Name == "" || pt.Name == "_" {
+			c.info.PatTypes[p] = nil
+			return
+		}
+		if _, dup := bindings[pt.Name]; dup {
+			c.errf("E176", pt.At, "identifier %q is bound twice in one pattern", pt.Name)
+			return
+		}
+		bindings[pt.Name] = t
+		c.info.PatTypes[p] = t
+
+	case *ast.LiteralPat:
+		c.checkLiteralPattern(pt, t)
+
+	case *ast.VariantPat:
+		payload, hasPayload, ok := VariantPayload(t, pt.Kind)
+		if !ok {
+			c.errf("E171", pt.At, "pattern %s does not belong to %s", pt.Kind, t.String())
+			return
+		}
+		if hasPayload != (pt.Arg != nil) {
+			c.errf("E173", pt.At, "pattern %s has an invalid binding", pt.Kind)
+			return
+		}
+		c.info.PatTypes[p] = payload
+		if pt.Arg != nil {
+			c.checkPattern(pt.Arg, payload, bindings)
+		}
+	}
+}
+
+func (c *checker) checkLiteralPattern(p *ast.LiteralPat, t Type) {
+	want := literalType(p.Value)
+	if want == nil {
+		c.errf("E177", p.At, "unsupported literal pattern")
+		return
+	}
+	if !sameType(want, t) {
+		c.errf("E177", p.At, "literal pattern of type %s does not match %s", want.String(), t.String())
+	}
+	c.info.PatTypes[p] = nil
+}
+
+func literalType(e ast.Expr) Type {
+	switch ex := e.(type) {
+	case *ast.IntLit:
+		return Int
+	case *ast.FloatLit:
+		return Float
+	case *ast.StringLit:
+		return String
+	case *ast.BoolLit:
+		return Bool
+	case *ast.Unary:
+		if ex.Op == "-" {
+			return literalType(ex.X)
+		}
+	}
+	return nil
+}
+
+// patternsExhaustive reports whether the unguarded patterns cover every value
+// of type t.
+func patternsExhaustive(pats []ast.Pattern, t Type) bool {
+	for _, p := range pats {
+		switch p.(type) {
+		case *ast.WildcardPat, *ast.BindingPat:
+			return true
+		}
+	}
+	switch tt := t.(type) {
+	case *OptionT:
+		none := false
+		var some []ast.Pattern
+		for _, p := range pats {
+			if v, ok := p.(*ast.VariantPat); ok {
+				switch v.Kind {
+				case "None":
+					none = true
+				case "Some":
+					if v.Arg != nil {
+						some = append(some, v.Arg)
+					}
+				}
+			}
+		}
+		return none && patternsExhaustive(some, tt.Elem)
+	case *ResultT:
+		okSeen, errSeen := false, false
+		var oks, errs []ast.Pattern
+		for _, p := range pats {
+			if v, ok := p.(*ast.VariantPat); ok {
+				switch v.Kind {
+				case "Ok":
+					okSeen = true
+					if v.Arg != nil {
+						oks = append(oks, v.Arg)
+					}
+				case "Err":
+					errSeen = true
+					if v.Arg != nil {
+						errs = append(errs, v.Arg)
+					}
+				}
+			}
+		}
+		return okSeen && errSeen && patternsExhaustive(oks, tt.Ok) && patternsExhaustive(errs, tt.Err)
+	}
+	return false
+}
+
 
 // checkExprExpected checks e knowing the type the context expects.
 // It is what makes `None` and `Ok(x)` inferable.
@@ -1162,11 +1389,11 @@ func (c *checker) checkCall(ex *ast.Call) Type {
 			}
 			return String
 		case "native_c":
-			if len(ex.Args) != 3 {
-				c.errf("E187", ex.At, "native_c expects source, output path, and arguments")
+			if len(ex.Args) != 5 {
+				c.errf("E187", ex.At, "native_c expects source, output path, compiler, opt flag, and arguments")
 				return nil
 			}
-			for i, want := range []Type{String, String, &Slice{Elem: String}} {
+			for i, want := range []Type{String, String, String, String, &Slice{Elem: String}} {
 				if actual := c.checkExprExpected(ex.Args[i], want); actual != nil && !sameType(actual, want) {
 					c.errf("E187", ex.Args[i].Pos(), "native_c argument %d expects %s", i+1, want.String())
 				}

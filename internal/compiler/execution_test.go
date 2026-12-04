@@ -160,6 +160,80 @@ func TestBackendExecution(t *testing.T) {
  fn consume(ok: bool) -> string { match choose(ok) { Err(e) => { return e }, Ok(v) => { return v } } }
  fn main() { println(consume(true)); println(consume(false)) }`, "yes\nno\n", false},
 		{"match wildcard binding", `fn main() { match Some("drop") { Some(_) => {}, None => {} }; let r: Result<string,string> = Err("drop"); match r { Ok(_) => {}, Err(_) => {} } }`, "", false},
+		{"match nested patterns", `fn main() {
+	let inner: Option<string> = Some("deep");
+	let outer: Option<Option<string>> = Some(inner);
+	match outer {
+		Some(Some(s)) => { println(s) },
+		Some(None) => { println("inner empty") },
+		None => { println("outer empty") },
+	};
+	let blank: Option<string> = None;
+	let empty: Option<Option<string>> = Some(blank);
+	match empty {
+		Some(Some(s)) => { println(s) },
+		Some(None) => { println("inner empty") },
+		None => { println("outer empty") },
+	};
+	let none: Option<Option<string>> = None;
+	match none {
+		Some(Some(s)) => { println(s) },
+		Some(None) => { println("inner empty") },
+		None => { println("outer empty") },
+	};
+}`, "deep\ninner empty\nouter empty\n", false},
+		{"match literal patterns", `fn main() {
+	let n = 2;
+	let word = match n {
+		1 => "one",
+		2 => "two",
+		_ => "many",
+	};
+	println(word);
+	let s = "hi";
+	let label = match s {
+		"hi" => "greeting",
+		"bye" => "farewell",
+		_ => "unknown",
+	};
+	println(label);
+	match true {
+		true => { println("yes") },
+		_ => { println("no") },
+	};
+}`, "two\ngreeting\nyes\n", false},
+		{"match guards", `fn main() {
+	let big: Option<int> = Some(50);
+	match big {
+		Some(x) if x > 10 => { println("big", x) },
+		Some(x) => { println("small", x) },
+		None => { println("none") },
+	};
+	let small: Option<int> = Some(5);
+	match small {
+		Some(x) if x > 10 => { println("big", x) },
+		Some(x) => { println("small", x) },
+		None => { println("none") },
+	};
+	let total = match Some(50) {
+		Some(x) if x > 100 => 0,
+		Some(x) => x + 1,
+		None => 0,
+	};
+	println(total);
+}`, "big 50\nsmall 5\n51\n", false},
+		{"match catch-all result", `fn main() {
+	let r: Result<string, string> = Err("boom");
+	match r {
+		Ok(v) => { println("ok", v) },
+		_ => { println("failed") },
+	};
+	let o: Option<string> = Some("kept");
+	let text = match o {
+		_ => "anything",
+	};
+	println(text);
+}`, "failed\nanything\n", false},
 		{"match as expression", `fn describe(o: Option<int>) -> string {
 	return match o {
 		Some(v) => "value",
@@ -232,7 +306,43 @@ fn main() { assert(test(), message()); println("running") }`, "condition\nmessag
 		{"slice reversed bounds", `fn main() { let xs = [1, 2]; println(len(xs[2:1])) }`, "gors: slice bounds out of range [2:1] (len 2)\n", true},
 		{"slice past length", `fn main() { let xs = [1, 2]; println(len(xs[:3])) }`, "gors: slice bounds out of range [0:3] (len 2)\n", true},
 		{"string slice bounds", `fn main() { println("ab"[0:3]) }`, "gors: slice bounds out of range [0:3] (len 2)\n", true},
+		{"int overflow wrapping", `fn main() {
+ let max = 9223372036854775807
+ let min = -9223372036854775807 - 1
+ println(max + 1)
+ println(min - 1)
+ println(-min)
+ println(max * 2)
+ println(min / -1)
+ println(min % -1)
+}`, "-9223372036854775808\n9223372036854775807\n-9223372036854775808\n-2\n-9223372036854775808\n0\n", false},
+		{"float formatting", `fn main() {
+ let z = 0.0
+ println(1.23456789)
+ println(0.1 + 0.2)
+ println(-2.0)
+ println(z / z)
+ println(1.0 / z)
+ println(-1.0 / z)
+}`, "1.23456789\n0.3\n-2\nNaN\n+Inf\n-Inf\n", false},
 	}
+	nulOut := strconv.Quote(filepath.ToSlash(filepath.Join(t.TempDir(), "nul.bin")))
+	cases = append(cases, executionCase{
+		"write_text preserves embedded nul",
+		`fn main() {
+ match write_text(` + nulOut + `, "a\0b\0c") {
+  Ok(_) => {
+   match read_bytes(` + nulOut + `) {
+    Ok(bs) => { println(len(bs), bs[0], bs[1], bs[2], bs[3], bs[4]) }
+    Err(e) => { println(e) }
+   }
+  }
+  Err(e) => { println(e) }
+ }
+}`,
+		"5 97 0 98 0 99\n",
+		false,
+	})
 	fixture := filepath.Join(t.TempDir(), "binary input")
 	if err := os.WriteFile(fixture, []byte{0, 13, 10, 255}, 0600); err != nil {
 		t.Fatal(err)

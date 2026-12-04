@@ -321,17 +321,78 @@ type Program struct {
 	Funcs   []*FuncDecl
 }
 
-// MatchStmt exhaustively destructures an Option or Result, evaluating Value once.
+// Pattern represents a destructuring pattern in a match arm.
+type Pattern interface {
+	pattern()
+	Pos() token.Pos
+}
+
+type WildcardPat struct {
+	At token.Pos
+}
+
+func (*WildcardPat) pattern()         {}
+func (p *WildcardPat) Pos() token.Pos { return p.At }
+
+type BindingPat struct {
+	Name string
+	At   token.Pos
+}
+
+func (*BindingPat) pattern()         {}
+func (p *BindingPat) Pos() token.Pos { return p.At }
+
+type VariantPat struct {
+	Kind string
+	Arg  Pattern
+	At   token.Pos
+}
+
+func (*VariantPat) pattern()         {}
+func (p *VariantPat) Pos() token.Pos { return p.At }
+
+type LiteralPat struct {
+	Value Expr
+	At    token.Pos
+}
+
+func (*LiteralPat) pattern()         {}
+func (p *LiteralPat) Pos() token.Pos { return p.At }
+
+// PatternBindings returns all variable names bound by p (excluding "_").
+func PatternBindings(p Pattern) []string {
+	var names []string
+	var walk func(Pattern)
+	walk = func(pat Pattern) {
+		switch pt := pat.(type) {
+		case *BindingPat:
+			if pt.Name != "" && pt.Name != "_" {
+				names = append(names, pt.Name)
+			}
+		case *VariantPat:
+			if pt.Arg != nil {
+				walk(pt.Arg)
+			}
+		}
+	}
+	if p != nil {
+		walk(p)
+	}
+	return names
+}
+
+// MatchStmt exhaustively destructures a value, evaluating Value once.
 type MatchStmt struct {
 	Value Expr
 	Arms  []*MatchArm
 	At    token.Pos
 }
 type MatchArm struct {
-	Kind, Name string
-	Body       *Block
-	Expr       Expr
-	At         token.Pos
+	Pat   Pattern
+	Guard Expr
+	Body  *Block
+	Expr  Expr
+	At    token.Pos
 }
 
 func (s *MatchStmt) stmt()          {}

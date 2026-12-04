@@ -103,7 +103,19 @@ fn main() {
 
 `match` works as a statement or an expression. It evaluates the subject once and consumes it. An `Option` match must cover `Some(binding)` and `None`. A `Result` match must cover `Ok(binding)` and `Err(binding)`. Arms can appear in any order. Duplicate, incompatible, or missing variants are errors.
 
-An arm can be an expression or a block. Each arm of a match expression produces the same result type. `Some(_)`, `Ok(_)`, and `Err(_)` discard the payload. Nested patterns, guards, and a catch-all `_ =>` arm are unavailable.
+An arm can be an expression or a block. Each arm of a match expression produces the same result type. `Some(_)`, `Ok(_)`, and `Err(_)` discard the payload.
+
+Patterns nest, so `Some(Some(x))` destructures an `Option<Option<T>>`. A `_` pattern matches anything and discards it, while a bare binding such as `value =>` binds the whole subject. On `int`, `float`, `bool`, and `string` the subject is compared against literal patterns, and such a match needs a `_` arm to be exhaustive. A guard (`Some(x) if x > 0 =>`) refines an arm: when the guard is false the next arm is tried, and guarded arms do not count toward exhaustiveness.
+
+```rust
+fn classify(code: int) -> string {
+    return match code {
+        0 => "ok",
+        1 => "retry",
+        _ => "fatal",
+    }
+}
+```
 
 `None` needs a type context. `Ok` and `Err` need a `Result<T, E>` context such as a local annotation or the function's return type. `value?` unwraps `Ok` and immediately returns the error on `Err`. The error types must match. The success types may differ.
 

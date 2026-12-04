@@ -17,7 +17,26 @@ func __gors_native_process(name string, args ...string) int64 {
     return 0
 }
 
-func __gors_native_c(source, output string, args []string) int64 {
+func __gors_find_cc() string {
+    if env := os.Getenv("CC"); env != "" {
+        return env
+    }
+    for _, name := range []string{"gcc", "clang", "cc"} {
+        if p, err := exec.LookPath(name); err == nil {
+            return p
+        }
+    }
+    return ""
+}
+
+func __gors_native_c(source, output, cc, opt string, args []string) int64 {
+    if cc == "" {
+        cc = __gors_find_cc()
+        if cc == "" {
+            fmt.Fprintln(os.Stderr, "gors-bootstrap: no C compiler found (install gcc or clang)")
+            return 2
+        }
+    }
     parent := ""
     if output != "" {
         parent = filepath.Dir(output)
@@ -37,7 +56,12 @@ func __gors_native_c(source, output string, args []string) int64 {
         fmt.Fprintln(os.Stderr, "gors-bootstrap: could not write temporary C source")
         return 2
     }
-    if status := __gors_native_process("gcc", "-std=c23", "-O2", input, "-o", binary); status != 0 {
+    ccArgs := []string{"-std=c23"}
+    if opt != "" {
+        ccArgs = append(ccArgs, opt)
+    }
+    ccArgs = append(ccArgs, input, "-o", binary)
+    if status := __gors_native_process(cc, ccArgs...); status != 0 {
         return status
     }
     if output == "" {

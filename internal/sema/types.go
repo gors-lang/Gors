@@ -127,7 +127,8 @@ type Info struct {
 	// MethodSel marks Field expressions that resolve to a method.
 	MethodSel map[ast.Expr]bool
 	// IfLetTypes holds the type bound by `if let PATTERN = expr`.
-	MatchTypes map[*ast.MatchArm]Type
+	// PatTypes holds the type each match pattern binds, if any.
+	PatTypes   map[ast.Pattern]Type
 	IfLetTypes map[*ast.IfLetStmt]Type
 	// Moves marks expressions that transfer ownership.
 	Moves       map[ast.Expr]bool

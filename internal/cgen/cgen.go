@@ -21,7 +21,8 @@ import (
 	"gors/internal/sema"
 )
 
-const prelude = `#include <stdio.h>
+const prelude = `#include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -33,6 +34,31 @@ typedef char* gors_str;
         fprintf(stderr, "gors: assertion failed: %s\n", message);
         exit(1);
     }
+}
+
+[[maybe_unused]] static int64_t gors_div(int64_t a, int64_t b) {
+    if (b == 0) {
+        fputs("gors: division by zero\n", stderr);
+        exit(1);
+    }
+    if (a == INT64_MIN && b == -1) return INT64_MIN;
+    return a / b;
+}
+
+[[maybe_unused]] static int64_t gors_rem(int64_t a, int64_t b) {
+    if (b == 0) {
+        fputs("gors: division by zero\n", stderr);
+        exit(1);
+    }
+    if (a == INT64_MIN && b == -1) return 0;
+    return a % b;
+}
+
+[[maybe_unused]] static const char* gors_fmt_float(double n, char* buf, size_t cap) {
+    if (isnan(n)) return "NaN";
+    if (isinf(n)) return n < 0 ? "-Inf" : "+Inf";
+    snprintf(buf, cap, "%.15g", n);
+    return buf;
 }
 
 static inline void gors_oom(void) {
@@ -243,8 +269,8 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
 		}
 		g.out.WriteString(native)
 		g.out.WriteString(`
-static int64_t gors_native_c(gors_str source, gors_str output, Slice_str args) {
-    return native_c(source, strlen(source), output, args.data, (size_t)args.len);
+static int64_t gors_native_c(gors_str source, gors_str output, gors_str cc, gors_str opt, Slice_str args) {
+    return native_c(source, strlen(source), output, cc, opt, args.data, (size_t)args.len);
 }
 `)
 	}
@@ -1171,6 +1197,122 @@ func blockTerminates(stmts []ast.Stmt) bool {
 	return ast.Terminates(&ast.Block{Stmts: stmts})
 }
 
+// patternBind is a value a match pattern binds, ready to be declared in C.
+type patternBind struct {
+	name string
+	typ  sema.Type
+	expr string
+}
+
+// patternCond lowers p against the C expression subject of type t.
+// It returns the conditions that must all hold and appends the bindings the
+// pattern introduces to binds.
+func (g *gen) patternCond(p ast.Pattern, subject string, t sema.Type, binds *[]patternBind) []string {
+	switch pt := p.(type) {
+	case *ast.WildcardPat:
+		*binds = append(*binds, patternBind{name: "_", typ: t, expr: subject})
+		return nil
+
+	case *ast.BindingPat:
+		*binds = append(*binds, patternBind{name: pt.Name, typ: t, expr: subject})
+		return nil
+
+	case *ast.LiteralPat:
+		return []string{g.literalCond(pt.Value, subject, t)}
+
+	case *ast.VariantPat:
+		payload, hasPayload, ok := sema.VariantPayload(t, pt.Kind)
+		if !ok {
+			return nil
+		}
+		var cond, field string
+		switch t.(type) {
+		case *sema.OptionT:
+			if pt.Kind == "Some" {
+				cond, field = subject+".some", "val"
+			} else {
+				cond = "!" + subject + ".some"
+			}
+		case *sema.ResultT:
+			if pt.Kind == "Ok" {
+				cond, field = subject+".ok", "val"
+			} else {
+				cond, field = "!"+subject+".ok", "err"
+			}
+		}
+		conds := []string{cond}
+		if hasPayload && pt.Arg != nil {
+			conds = append(conds, g.patternCond(pt.Arg, subject+"."+field, payload, binds)...)
+		}
+		return conds
+	}
+	return nil
+}
+
+// literalCond compares subject to a literal pattern value.
+func (g *gen) literalCond(v ast.Expr, subject string, t sema.Type) string {
+	if lit, ok := v.(*ast.StringLit); ok && isStringType(t) {
+		return "gors_str_eq(" + subject + ", " + cQuote(lit.Value) + ")"
+	}
+	return "(" + subject + " == " + g.expr(v) + ")"
+}
+
+// bindPattern declares the bindings of a match arm in the current scope.
+func (g *gen) bindPattern(binds []patternBind) {
+	for _, b := range binds {
+		name := mangle(b.name)
+		g.line("%s %s = %s;", cType(b.typ), name, b.expr)
+		g.declareOwned(name, b.typ)
+	}
+}
+
+// genMatchArms emits one guarded if-block per arm. done is set once an arm
+// has taken the value, so later arms are skipped.
+func (g *gen) genMatchArms(arms []*ast.MatchArm, subject string, t sema.Type, done string, snap []bool, body func(*ast.MatchArm)) {
+	for _, arm := range arms {
+		g.restoreOwned(snap)
+		var binds []patternBind
+		conds := g.patternCond(arm.Pat, subject, t, &binds)
+		g.line("if (!%s) {", done)
+		g.ind++
+		if len(conds) > 0 {
+			g.line("if (%s) {", strings.Join(conds, " && "))
+			g.ind++
+		}
+		g.pushScope()
+		g.bindPattern(binds)
+		if len(binds) > 0 {
+			g.markMoved(subject)
+		}
+		end := ""
+		if arm.Guard != nil {
+			end = g.temp() + "_end"
+			g.line("if (!(%s)) goto %s;", g.expr(arm.Guard), end)
+		}
+		g.line("%s = true;", done)
+		body(arm)
+		if len(binds) == 0 {
+			// The arm only inspected the value, so the subject still owns it.
+			g.dropScopeIfOwned(subject, t)
+		}
+		if arm.Body == nil || !ast.Terminates(arm.Body) {
+			g.dropScope()
+		}
+		if end != "" {
+			// A failed guard leaves the subject owning the payload, so the
+			// bindings above must not be dropped on that path.
+			g.line("%s: ;", end)
+		}
+		g.popScope()
+		if len(conds) > 0 {
+			g.ind--
+			g.line("}")
+		}
+		g.ind--
+		g.line("}")
+	}
+}
+
 func (g *gen) genMatch(st *ast.MatchStmt) {
 	t := g.info.ExprTypes[st.Value]
 	value := g.take(st.Value)
@@ -1178,42 +1320,16 @@ func (g *gen) genMatch(st *ast.MatchStmt) {
 	g.line("%s %s = %s;", cType(t), tmp, value)
 	g.declareOwned(tmp, t)
 	snap := g.snapshotOwned()
-	cond := tmp + ".some"
-	if _, ok := t.(*sema.ResultT); ok {
-		cond = tmp + ".ok"
-	}
-	if st.Arms[0].Kind == "None" || st.Arms[0].Kind == "Err" {
-		cond = "!" + cond
-	}
-	g.line("if (%s) {", cond)
-	for i, arm := range st.Arms {
-		if i > 0 {
-			g.line("} else {")
-		}
-		g.restoreOwned(snap)
-		g.ind++
-		g.pushScope()
-		if bound := g.info.MatchTypes[arm]; bound != nil {
-			field := "val"
-			if arm.Kind == "Err" {
-				field = "err"
-			}
-			g.line("%s %s = %s.%s;", cType(bound), mangle(arm.Name), tmp, field)
-			g.declareOwned(mangle(arm.Name), bound)
-		}
-		g.markMoved(tmp)
+	done := g.temp()
+	g.line("bool %s = false;", done)
+	g.genMatchArms(st.Arms, tmp, t, done, snap, func(arm *ast.MatchArm) {
 		for _, s := range arm.Body.Stmts {
 			g.genStmt(s)
 		}
-		if !ast.Terminates(arm.Body) {
-			g.dropScope()
-		}
-		g.popScope()
-		g.ind--
-	}
-	g.line("}")
+	})
 	g.markMoved(tmp)
 }
+
 
 // dropTemps releases borrowed expression results after their full statement.
 func (g *gen) dropTemps() {
@@ -1373,6 +1489,9 @@ func (g *gen) rawExpr(e ast.Expr) string {
 		return name
 
 	case *ast.Unary:
+		if ex.Op == "-" && isIntType(g.info.ExprTypes[ex]) {
+			return "((int64_t)(UINT64_C(0) - (uint64_t)(" + g.expr(ex.X) + ")))"
+		}
 		return "(" + ex.Op + g.expr(ex.X) + ")"
 
 	case *ast.Binary:
@@ -1407,6 +1526,16 @@ func (g *gen) rawExpr(e ast.Expr) string {
 		}
 		left := g.expr(ex.X)
 		right := g.expr(ex.Y)
+		if isIntType(g.info.ExprTypes[ex.X]) {
+			switch ex.Op {
+			case "+", "-", "*":
+				return "((int64_t)((uint64_t)(" + left + ") " + ex.Op + " (uint64_t)(" + right + ")))"
+			case "/":
+				return "gors_div(" + left + ", " + right + ")"
+			case "%":
+				return "gors_rem(" + left + ", " + right + ")"
+			}
+		}
 		return "(" + left + " " + ex.Op + " " + right + ")"
 
 	case *ast.AddrOf:
@@ -1488,30 +1617,9 @@ func (g *gen) rawExpr(e ast.Expr) string {
 		g.line("%s %s = %s;", cType(t), valTmp, g.take(ex.Value))
 		g.declareOwned(valTmp, t)
 		snap := g.snapshotOwned()
-		cond := valTmp + ".some"
-		if _, ok := t.(*sema.ResultT); ok {
-			cond = valTmp + ".ok"
-		}
-		if ex.Arms[0].Kind == "None" || ex.Arms[0].Kind == "Err" {
-			cond = "!" + cond
-		}
-		g.line("if (%s) {", cond)
-		for i, arm := range ex.Arms {
-			if i > 0 {
-				g.line("} else {")
-			}
-			g.restoreOwned(snap)
-			g.ind++
-			g.pushScope()
-			if bound := g.info.MatchTypes[arm]; bound != nil {
-				field := "val"
-				if arm.Kind == "Err" {
-					field = "err"
-				}
-				g.line("%s %s = %s.%s;", cType(bound), mangle(arm.Name), valTmp, field)
-				g.declareOwned(mangle(arm.Name), bound)
-			}
-			g.markMoved(valTmp)
+		done := g.temp()
+		g.line("bool %s = false;", done)
+		g.genMatchArms(ex.Arms, valTmp, t, done, snap, func(arm *ast.MatchArm) {
 			if arm.Body != nil {
 				for _, s := range arm.Body.Stmts {
 					g.genStmt(s)
@@ -1524,13 +1632,7 @@ func (g *gen) rawExpr(e ast.Expr) string {
 					g.markMoved(val)
 				}
 			}
-			if arm.Body == nil || !ast.Terminates(arm.Body) {
-				g.dropScope()
-			}
-			g.popScope()
-			g.ind--
-		}
-		g.line("}")
+		})
 		g.markMoved(valTmp)
 		if ownsValue(retT) {
 			g.declareOwned(resTmp, retT)
@@ -1586,14 +1688,20 @@ func (g *gen) call(ex *ast.Call) string {
 		case "write_text":
 			path := g.strOperand(ex.Args[0])
 			data := g.strOperand(ex.Args[1])
-			return "gors_write_text(" + path + ", " + data + ")"
+			size := "SIZE_MAX"
+			if lit, ok := ex.Args[1].(*ast.StringLit); ok {
+				size = strconv.Itoa(len(lit.Value))
+			}
+			return "gors_write_text(" + path + ", " + data + ", " + size + ")"
 		case "bytes_to_string":
 			return "gors_bytes_to_string(" + g.expr(ex.Args[0]) + ")"
 		case "native_c":
 			source := g.strOperand(ex.Args[0])
 			output := g.strOperand(ex.Args[1])
-			args := g.expr(ex.Args[2])
-			return "gors_native_c(" + source + ", " + output + ", " + args + ")"
+			cc := g.strOperand(ex.Args[2])
+			opt := g.strOperand(ex.Args[3])
+			args := g.expr(ex.Args[4])
+			return "gors_native_c(" + source + ", " + output + ", " + cc + ", " + opt + ", " + args + ")"
 		case "len":
 			if len(ex.Args) == 1 {
 				if _, isSlice := g.info.ExprTypes[ex.Args[0]].(*sema.Slice); isSlice {
@@ -1764,8 +1872,8 @@ func (g *gen) printCall(args []ast.Expr, newline, stderr bool) string {
 				fmts = append(fmts, "%lld")
 				vals = append(vals, "(long long)("+expr+")")
 			case "float":
-				fmts = append(fmts, "%g")
-				vals = append(vals, "(double)("+expr+")")
+				fmts = append(fmts, "%s")
+				vals = append(vals, "gors_fmt_float((double)("+expr+"), (char[32]){0}, 32)")
 			case "bool":
 				fmts = append(fmts, "%s")
 				vals = append(vals, "(("+expr+") ? \"true\" : \"false\")")
@@ -1884,6 +1992,11 @@ func isStringType(t sema.Type) bool {
 	return ok && b.Name == "string"
 }
 
+func isIntType(t sema.Type) bool {
+	b, ok := t.(*sema.Basic)
+	return ok && b.Name == "int"
+}
+
 // --- naming ---
 
 func cQuote(s string) string {
@@ -1903,7 +2016,7 @@ func cQuote(s string) string {
 			sb.WriteString("\\r")
 		default:
 			if r < 0x20 {
-				sb.WriteString(fmt.Sprintf("\\x%02x", r))
+				sb.WriteString(fmt.Sprintf("\\%03o", r))
 			} else {
 				sb.WriteRune(r)
 			}

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `match` takes arbitrary patterns: nested destructuring (`Some(Some(x))`),
+  a catch-all `_`, whole-value bindings (`value =>`), and literal patterns on
+  `int`, `float`, `bool`, and `string`. Guards (`Some(x) if x > 0 =>`) refine an
+  arm and fall through to the next one when they fail. Exhaustiveness is checked
+  per variant and per nested payload, and literal matches require a `_` arm.
 - Added `assert(condition, message)` to both compilers. A failed assertion
   prints a diagnostic to stderr and exits with status 1.
 - Both compilers merge ownership states from branches that can reach the next

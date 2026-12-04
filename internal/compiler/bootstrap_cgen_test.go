@@ -135,6 +135,19 @@ func TestBootstrapCEmitter(t *testing.T) {
 				}
 			}`), "2\n3\n-4\n", "unavailable\n", 0, nil},
 		{"explicit reference parameters", filepath.Join("..", "..", "examples", "structs.gors"), "25\n4\n5\n", "", 0, nil},
+		{"lifetime elision", filepath.Join("..", "..", "examples", "lifetime_elision.gors"), "initial x: 15\ninitial y: 30\nmodified x: 99\nfirst number: 100\n", "", 0, nil},
+		{"local mutable references", write("local mutable references", `
+			fn main() {
+				let mut x = 10
+				let r = &mut x;
+				*r = 25
+				println(x)
+				let mut xs = [1, 2]
+				let rx = &mut xs
+				push(rx, 3)
+				println(len(xs), xs[2])
+			}
+		`), "25\n3 3\n", "", 0, nil},
 		{"method receivers", filepath.Join("..", "..", "examples", "methods.gors"), "25\n4\n5\n", "", 0, nil},
 		{"file modules", filepath.Join("..", "..", "examples", "modules", "main.gors"), "25\nhello\n", "", 0, nil},
 		{"Option expression and bytes", write("Option expression and bytes", `
@@ -292,7 +305,11 @@ func TestBootstrapCEmitter(t *testing.T) {
 		{"loop may not reinitialize", checkedFixture("loop may not reinitialize", "E200", `fn take(xs: []int) {} fn demo(flag: bool) { let mut xs = [1]; take(xs); while flag { xs = [2]; break }; println(len(xs)) } fn main() {}`), "use of moved value"},
 		{"mutation during slice iteration", checkedFixture("mutation during slice iteration", "E204", `fn main() { let mut xs = [1]; for n in xs { push(&mut xs, n) } }`), "conflicting borrows"},
 		{"conflicting receiver borrow", checkedFixture("conflicting receiver borrow", "E205", `struct A { x: int } fn (p: &mut A) f(q: &A) {} fn main() { let mut a = A { x: 1 }; a.f(&a) }`), "conflicting borrows in call"},
-		{"escaping reference", write("escaping reference", `struct A { x: int } fn f(p: &A) -> &A { return p } fn main() {}`), "returning references is outside"},
+		{"escaping reference", checkedFixture("escaping reference", "E211", `struct A { x: int } fn f(p: &A) -> &int { let x = 1; return &x } fn main() {}`), "cannot return reference to local variable"},
+		{"return ref without input ref", checkedFixture("return ref without input ref", "E211", `fn f() -> &int { let x = 1; return &x } fn main() {}`), "cannot return reference without an input reference"},
+		{"ambiguous return lifetime", checkedFixture("ambiguous return lifetime", "E211", `fn f(a: &int, b: &int) -> &int { return a } fn main() {}`), "ambiguous lifetime"},
+		{"copy mutable reference", checkedFixture("copy mutable reference", "E209", `fn main() { let mut x = 1; let r = &mut x; let r2 = r; *r2 = 2 }`), "mutable reference"},
+		{"read while mutably borrowed", checkedFixture("read while mutably borrowed", "E202", `fn main() { let mut x = 1; let r = &mut x; println(x); *r = 2 }`), "mutably borrowed"},
 		{"nonexhaustive Option", write("nonexhaustive Option", `fn main() { match Some(1) { Some(x) => println(x) } }`), "match must cover both Some and None"},
 		{"wrong try error type", write("wrong try error type", `
 			fn source() -> Result<int, string> { return Err("bad") }
@@ -526,7 +543,11 @@ func TestBootstrapNativeCLI(t *testing.T) {
 			if err := os.WriteFile(output, []byte("existing output"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			out, errOut := runBootstrapCommand(t, cli, 0, "build", example("fib"), "-o", output)
+			out, errOut := runBootstrapCommand(t, cli, 0, "--version")
+			if !strings.HasPrefix(out, "GoRs ") || errOut != "" {
+				t.Fatalf("--version gave stdout %q stderr %q", out, errOut)
+			}
+			out, errOut = runBootstrapCommand(t, cli, 0, "build", example("fib"), "--out="+output, "--opt=-O0")
 			if out != "" || errOut != "" {
 				t.Fatalf("build gave stdout %q stderr %q", out, errOut)
 			}

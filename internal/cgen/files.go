@@ -14,7 +14,7 @@ static bool gors_replace_file(const char* from, const char* to) {
 #endif
 }
 
-[[maybe_unused]] static Result_bool_str gors_write_text(const char* path, const char* text) {
+[[maybe_unused]] static Result_bool_str gors_write_text(const char* path, const char* text, size_t size) {
     const char* error = "could not write file";
     size_t path_len = strlen(path);
     if (path_len == 0 || path_len > SIZE_MAX - 32)
@@ -44,7 +44,7 @@ static bool gors_replace_file(const char* from, const char* to) {
     }
     bool ok = false;
     if (file) {
-        size_t size = strlen(text);
+        if (size == SIZE_MAX) size = strlen(text);
         ok = fwrite(text, 1, size, file) == size;
         if (fclose(file) != 0) ok = false;
         if (ok) ok = gors_replace_file(temp, path);

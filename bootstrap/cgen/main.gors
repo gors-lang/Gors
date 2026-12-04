@@ -22,6 +22,94 @@ fn write_output(path: &string, lines: &[]string) -> int {
     }
 }
 
+fn int_str(n: int) -> string {
+    if n == 0 { return "0" }
+    let mut v = n
+    let mut neg = false
+    if v < 0 {
+        neg = true
+        v = -v
+    }
+    let mut digits: []int = []
+    while v > 0 {
+        push(&mut digits, 48 + v % 10)
+        v = v / 10
+    }
+    let mut out: []int = []
+    if neg { push(&mut out, 45) }
+    let mut i = len(digits) - 1
+    while i >= 0 {
+        push(&mut out, digits[i])
+        i = i - 1
+    }
+    return bytes_to_string(out)
+}
+
+fn is_ident_byte(b: int) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn print_diagnostic(path: &string, issue: &imports::ParseError) {
+    let line_num = int_str(issue.line)
+    let col_num = int_str(issue.col)
+    eprintln(*path + ":" + line_num + ":" + col_num + ": error: " + issue.message)
+    if issue.line < 1 || issue.col < 1 { return }
+    match read_bytes(*path) {
+        Ok(bytes) => {
+            let mut cur_line = 1
+            let mut start = 0
+            let n = len(bytes)
+            while start < n && cur_line < issue.line {
+                if bytes[start] == 10 { cur_line = cur_line + 1 }
+                start = start + 1
+            }
+            if cur_line != issue.line { return }
+            let mut end = start
+            while end < n && bytes[end] != 10 { end = end + 1 }
+            if end > start && bytes[end - 1] == 13 { end = end - 1 }
+            let mut line_bytes: []int = []
+            let mut k = start
+            while k < end {
+                let b = bytes[k]
+                if b > 0 { push(&mut line_bytes, b) }
+                k = k + 1
+            }
+            let line_text = bytes_to_string(line_bytes)
+            let mut gutter_spaces: []int = []
+            let mut g = 0
+            while g < len(line_num) {
+                push(&mut gutter_spaces, 32)
+                g = g + 1
+            }
+            let mut prefix: []int = []
+            let mut p = start
+            let mut col = 1
+            while p < end && col < issue.col {
+                let b = bytes[p]
+                if b == 9 {
+                    push(&mut prefix, 9)
+                } else if b < 128 || b >= 192 {
+                    push(&mut prefix, 32)
+                }
+                if b < 128 || b >= 192 { col = col + 1 }
+                p = p + 1
+            }
+            let mut carets: []int = []
+            push(&mut carets, 94)
+            if p < end && is_ident_byte(bytes[p]) {
+                p = p + 1
+                while p < end && is_ident_byte(bytes[p]) {
+                    push(&mut carets, 94)
+                    p = p + 1
+                }
+            }
+            eprintln(" " + line_num + " | " + line_text)
+            eprintln(" " + bytes_to_string(gutter_spaces) + " | " + bytes_to_string(prefix) + bytes_to_string(carets))
+        }
+        Err(_) => {}
+    }
+}
+
 fn emit_file(path: &string, bytes: []int, output: &string) -> int {
     match compile(path, bytes) {
         Ok(lines) => {
@@ -30,7 +118,7 @@ fn emit_file(path: &string, bytes: []int, output: &string) -> int {
             return 0
         }
         Err(issue) => {
-            eprintln(issue.line, issue.col, issue.message)
+            print_diagnostic(path, &issue)
             return 1
         }
     }
@@ -43,45 +131,167 @@ fn compile_file(path: &string, output: &string) -> int {
     }
 }
 
-fn native_file(path: &string, output: &string, args: &[]string) -> int {
+fn native_file(path: &string, output: &string, cc: &string, opt: &string, args: &[]string) -> int {
     match read_bytes(*path) {
         Ok(source) => {
             match compile(path, source) {
                 Ok(lines) => {
                     let c_source = join_lines(&lines, 0, len(lines))
-                    return native_c(c_source, *output, *args)
+                    return native_c(c_source, *output, *cc, *opt, *args)
                 }
-                Err(issue) => { eprintln(issue.line, issue.col, issue.message); return 1 }
+                Err(issue) => { print_diagnostic(path, &issue); return 1 }
             }
         }
         Err(issue) => { eprintln("gors-bootstrap:", *path, issue); return 2 }
     }
 }
 
+struct Options {
+    out: string,
+    opt: string,
+    cc: string,
+    file: string,
+    valid: bool,
+}
+
+fn starts_with(s: &string, prefix: &string) -> bool {
+    if len(*s) < len(*prefix) { return false }
+    return (*s)[:len(*prefix)] == *prefix
+}
+
+fn print_usage() {
+    eprintln("GoRs bootstrap compiler")
+    eprintln("")
+    eprintln("usage:")
+    eprintln("  gors-bootstrap emit  <file.gors> [-o <output.c>]")
+    eprintln("  gors-bootstrap build <file.gors> -o <executable> [--opt <flag>] [--cc <compiler>]")
+    eprintln("  gors-bootstrap run   <file.gors> [--opt <flag>] [--cc <compiler>] [-- arguments...]")
+    eprintln("  gors-bootstrap --version")
+}
+
+fn parse_options(args: &[]string, limit: int) -> Options {
+    let mut opts = Options { out: "", opt: "-O2", cc: "", file: "", valid: true }
+    let mut i = 1
+    let eq_o = "-o="
+    let eq_out = "--out="
+    let eq_opt = "--opt="
+    let eq_cc = "--cc="
+    let dash = "-"
+    while i < limit {
+        let a = (*args)[i] + ""
+        if a == "-o" || a == "--out" {
+            if i + 1 >= limit {
+                eprintln("gors-bootstrap: missing value for", a)
+                opts.valid = false
+                break
+            }
+            opts.out = (*args)[i + 1] + ""
+            i = i + 2
+        } else if starts_with(&a, &eq_o) {
+            opts.out = a[3:]
+            i = i + 1
+        } else if starts_with(&a, &eq_out) {
+            opts.out = a[6:]
+            i = i + 1
+        } else if a == "--opt" {
+            if i + 1 >= limit {
+                eprintln("gors-bootstrap: missing value for --opt")
+                opts.valid = false
+                break
+            }
+            opts.opt = (*args)[i + 1] + ""
+            i = i + 2
+        } else if starts_with(&a, &eq_opt) {
+            opts.opt = a[6:]
+            i = i + 1
+        } else if a == "--cc" {
+            if i + 1 >= limit {
+                eprintln("gors-bootstrap: missing value for --cc")
+                opts.valid = false
+                break
+            }
+            opts.cc = (*args)[i + 1] + ""
+            i = i + 2
+        } else if starts_with(&a, &eq_cc) {
+            opts.cc = a[5:]
+            i = i + 1
+        } else if starts_with(&a, &dash) {
+            eprintln("gors-bootstrap: unknown flag:", a)
+            print_usage()
+            opts.valid = false
+            break
+        } else if opts.file == "" {
+            opts.file = a
+            i = i + 1
+        } else {
+            eprintln("gors-bootstrap: unexpected argument:", a)
+            print_usage()
+            opts.valid = false
+            break
+        }
+    }
+    return opts
+}
+
 fn main(args: []string) -> int {
-    if len(args) == 2 && args[0] == "emit" {
-        let output = ""
-        return compile_file(&args[1], &output)
+    if len(args) == 0 {
+        print_usage()
+        return 2
     }
-    if len(args) == 4 && args[0] == "emit" && args[2] == "-o" && args[3] != "" {
-        return compile_file(&args[1], &args[3])
+    let cmd = args[0] + ""
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        println("GoRs 1.0.0-alpha.4")
+        return 0
     }
-    if len(args) == 4 && args[0] == "build" && args[2] == "-o" && args[3] != "" {
-        let empty: []string = []
-        return native_file(&args[1], &args[3], &empty)
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        print_usage()
+        return 0
     }
-    if len(args) >= 2 && args[0] == "run" && (len(args) == 2 || args[2] == "--") {
-        let mut forwarded: []string = []
-        let mut i = 3
+    if cmd != "emit" && cmd != "build" && cmd != "run" {
+        eprintln("gors-bootstrap: unknown command:", cmd)
+        print_usage()
+        return 2
+    }
+
+    let mut limit = len(args)
+    let mut forwarded: []string = []
+    if cmd == "run" {
+        let mut split = -1
+        let mut i = 1
         while i < len(args) {
-            push(&mut forwarded, args[i] + "")
+            if args[i] == "--" {
+                split = i
+                break
+            }
             i = i + 1
         }
-        let temporary = ""
-        return native_file(&args[1], &temporary, &forwarded)
+        if split >= 0 {
+            limit = split
+            let mut j = split + 1
+            while j < len(args) {
+                push(&mut forwarded, args[j] + "")
+                j = j + 1
+            }
+        }
     }
-    eprintln("usage: gors-bootstrap emit <file> [-o <output.c>]")
-    eprintln("       gors-bootstrap build <file> -o <executable>")
-    eprintln("       gors-bootstrap run <file> [-- arguments...]")
-    return 2
+
+    let opts = parse_options(&args, limit)
+    if !opts.valid { return 2 }
+    if opts.file == "" {
+        print_usage()
+        return 2
+    }
+    if cmd == "emit" {
+        return compile_file(&opts.file, &opts.out)
+    }
+    if cmd == "build" {
+        if opts.out == "" {
+            eprintln("gors-bootstrap: build requires -o <executable>")
+            return 2
+        }
+        let empty: []string = []
+        return native_file(&opts.file, &opts.out, &opts.cc, &opts.opt, &empty)
+    }
+    let temporary = ""
+    return native_file(&opts.file, &temporary, &opts.cc, &opts.opt, &forwarded)
 }

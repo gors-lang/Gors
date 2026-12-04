@@ -34,6 +34,7 @@ struct Scope {
     loan_count: int,
     block_end: int,
     loop_locals: int,
+    elided_local: int,
 }
 
 pub struct Checked {
@@ -411,12 +412,14 @@ fn (c: &Checked) call(scope: &mut Scope, id: int, expected: int) -> Result<int, 
         return Ok(4)
     }
     if c.word(tok.start, tok.end, [110, 97, 116, 105, 118, 101, 95, 99]) { // native_c
-        if argc != 3 { return Err(c.issue(callee.first, "native_c expects three arguments")) }
+        if argc != 5 { return Err(c.issue(callee.first, "native_c expects five arguments")) }
         let source_type = c.read_arg(scope, node.children[1], 4)?
         let output_type = c.read_arg(scope, node.children[2], 4)?
-        let args_type = c.read_arg(scope, node.children[3], 14)?
-        if source_type != 4 || output_type != 4 || args_type != 14 {
-            return Err(c.issue(callee.first, "native_c expects string, string and []string"))
+        let cc_type = c.read_arg(scope, node.children[3], 4)?
+        let opt_type = c.read_arg(scope, node.children[4], 4)?
+        let args_type = c.read_arg(scope, node.children[5], 14)?
+        if source_type != 4 || output_type != 4 || cc_type != 4 || opt_type != 4 || args_type != 14 {
+            return Err(c.issue(callee.first, "native_c expects four strings and []string"))
         }
         return Ok(1)
     }
@@ -467,7 +470,79 @@ fn (scope: &Scope) owner(index: int) -> int {
     return index
 }
 
-fn (c: &Checked) check_loan(scope: &Scope, owner: int, exclusive: bool, token: int) -> Result<bool, imports::ParseError> {
+fn (c: &Checked) elided_param_index(header_index: int) -> Result<int, imports::ParseError> {
+    let header = &c.headers[header_index]
+    let ret = c.type_at(header.return_type_token)?
+    if !is_reference(ret) { return Ok(-1) }
+    if header.method {
+        let receiver_type = c.type_at(header.receiver_type_token)?
+        if is_reference(receiver_type) { return Ok(0) }
+        let mut ref_count = 0
+        let mut elided = -1
+        for param_index, param in header.bindings {
+            let typ = c.type_at(param.type_token)?
+            if is_reference(typ) {
+                ref_count = ref_count + 1
+                elided = 1 + param_index
+            }
+        }
+        if ref_count == 0 {
+            return Err(c.issue(header.name_token, "cannot return reference without an input reference"))
+        }
+        if ref_count > 1 {
+            return Err(c.issue(header.name_token, "ambiguous lifetime: method has multiple input references"))
+        }
+        return Ok(elided)
+    }
+    let mut ref_count = 0
+    let mut elided = -1
+    for param_index, param in header.bindings {
+        let typ = c.type_at(param.type_token)?
+        if is_reference(typ) {
+            ref_count = ref_count + 1
+            elided = param_index
+        }
+    }
+    if ref_count == 0 {
+        return Err(c.issue(header.name_token, "cannot return reference without an input reference"))
+    }
+    if ref_count > 1 {
+        return Err(c.issue(header.name_token, "ambiguous lifetime: function has multiple input references"))
+    }
+    return Ok(elided)
+}
+
+fn (c: &Checked) borrow_root(scope: &Scope, id: int) -> Result<int, imports::ParseError> {
+    let node = &c.tree.nodes[id]
+    if node.kind == "group" { return c.borrow_root(scope, node.children[0]) }
+    if node.kind == "call" {
+        let callee = &c.tree.nodes[node.children[0]]
+        if callee.kind == "field" {
+            let recv = callee.children[0]
+            let recv_type = scope.types[recv]
+            let method_index = c.method(recv_type, callee.children[1])?
+            let elided = c.elided_param_index(method_index)?
+            if elided == 0 { return c.borrow_root(scope, recv) }
+            if elided > 0 && elided < len(node.children) {
+                return c.borrow_root(scope, node.children[elided])
+            }
+            return Ok(-1)
+        }
+        if callee.kind == "name" {
+            let fn_index = c.function(callee.first, callee.next)?
+            if fn_index >= 0 {
+                let elided = c.elided_param_index(fn_index)?
+                if elided >= 0 && 1 + elided < len(node.children) {
+                    return c.borrow_root(scope, node.children[1 + elided])
+                }
+            }
+            return Ok(-1)
+        }
+    }
+    return Ok(c.root_local(scope, id))
+}
+
+fn (c: &Checked) check_loan_skip(scope: &Scope, owner: int, skip_local: int, exclusive: bool, token: int) -> Result<bool, imports::ParseError> {
     if owner < 0 { return Ok(true) }
     let mut i = 0
     while i < scope.loan_count {
@@ -476,23 +551,31 @@ fn (c: &Checked) check_loan(scope: &Scope, owner: int, exclusive: bool, token: i
         }
         i = i + 1
     }
-    if exclusive {
-        let mut j = 0
-        while j < scope.visible {
+    let mut j = 0
+    while j < scope.visible {
+        if j != skip_local {
             let local = &scope.locals[j]
-            if local.owner == owner && local.last_use >= token {
+            if local.owner == owner && local.last_use >= token && (exclusive || is_mut_reference(local.typ)) {
+                if is_mut_reference(local.typ) {
+                    return Err(c.issue(token, "conflicting borrow: value is still mutably borrowed"))
+                }
                 return Err(c.issue(token, "conflicting borrow: value is still shared"))
             }
-            j = j + 1
         }
+        j = j + 1
     }
     return Ok(true)
 }
 
+fn (c: &Checked) check_loan(scope: &Scope, owner: int, exclusive: bool, token: int) -> Result<bool, imports::ParseError> {
+    return c.check_loan_skip(scope, owner, -1, exclusive, token)
+}
+
 fn (c: &Checked) hold(scope: &mut Scope, id: int, mutable: bool) -> Result<bool, imports::ParseError> {
-    let owner = scope.owner(c.root_local(&*scope, id))
+    let access = c.root_local(&*scope, id)
+    let owner = scope.owner(access)
     if owner < 0 { return Ok(true) }
-    let checked = c.check_loan(&*scope, owner, mutable, c.tree.nodes[id].first)?
+    let checked = c.check_loan_skip(&*scope, owner, access, mutable, c.tree.nodes[id].first)?
     let loan = Loan { owner: owner, mutable: mutable }
     if scope.loan_count == len(scope.loans) { push(&mut scope.loans, loan) }
     else { scope.loans[scope.loan_count] = loan }
@@ -667,7 +750,7 @@ fn (c: &Checked) raw_expr(scope: &mut Scope, id: int, expected: int) -> Result<i
         let index = c.local(&*scope, tok.start, tok.end)
         if index < 0 { return Err(c.issue(node.first, "unknown local name")) }
         if scope.locals[index].moved { return Err(c.issue(node.first, "use of moved value")) }
-        let checked = c.check_loan(&*scope, scope.owner(index), false, node.first)?
+        let checked = c.check_loan_skip(&*scope, scope.owner(index), index, false, node.first)?
         return Ok(scope.locals[index].typ)
     }
     if node.kind == "group" { return c.expr(scope, node.children[0], expected) }
@@ -824,13 +907,20 @@ fn (c: &Checked) let_stmt(scope: &mut Scope, id: int) -> Result<bool, imports::P
     let mut expected = -1
     if node.children[1] >= 0 { expected = c.type_at(c.tree.nodes[node.children[1]].first)? }
     let actual = c.consume(scope, node.children[2], expected)?
-    if is_mut_reference(actual) { return Err(c.issue(node.first, "local mutable reference bindings are outside the bootstrap subset")) }
+    if is_mut_reference(actual) {
+        let mut init_id = node.children[2]
+        while c.tree.nodes[init_id].kind == "group" { init_id = c.tree.nodes[init_id].children[0] }
+        if c.tree.nodes[init_id].kind == "name" {
+            return Err(c.issue(node.first, "mutable reference cannot be copied"))
+        }
+    }
     if actual == 0 { return Err(c.issue(node.first, "initializer must have a value")) }
     if expected >= 0 && actual != expected { return Err(c.issue(node.first, "initializer type mismatch")) }
     let index = scope.visible
     let installed = c.define_node(scope, node.children[0], actual, node.kind == "let_mut")?
     if is_reference(actual) && scope.visible > index {
-        let owner = scope.owner(c.root_local(&*scope, node.children[2]))
+        let root_id = c.borrow_root(&*scope, node.children[2])?
+        let owner = scope.owner(root_id)
         if owner >= 0 {
             scope.locals[index].owner = owner
             let local = &scope.locals[index]
@@ -864,8 +954,9 @@ fn (c: &Checked) place(id: int) -> bool {
 }
 
 fn (c: &Checked) writable_type(scope: &mut Scope, id: int) -> Result<int, imports::ParseError> {
-    let owner = scope.owner(c.root_local(&*scope, id))
-    let checked = c.check_loan(&*scope, owner, true, c.tree.nodes[id].first)?
+    let access = c.root_local(&*scope, id)
+    let owner = scope.owner(access)
+    let checked = c.check_loan_skip(&*scope, owner, access, true, c.tree.nodes[id].first)?
     let typ = c.raw_writable_type(scope, id)?
     scope.types[id] = typ
     return Ok(typ)
@@ -962,6 +1053,16 @@ fn (c: &Checked) stmt(scope: &mut Scope, id: int) -> Result<bool, imports::Parse
         if len(node.children) > 0 {
             actual = c.consume(scope, node.children[0], expected_type)?
             if actual == 0 { return Err(c.issue(node.first, "return expression must have a value")) }
+            if is_reference(scope.return_type) {
+                let root_id = c.borrow_root(&*scope, node.children[0])?
+                let root = scope.owner(root_id)
+                if root < 0 || root != scope.elided_local {
+                    if root >= 0 {
+                        return Err(c.issue(node.first, "cannot return reference to local variable or non-elided parameter"))
+                    }
+                    return Err(c.issue(node.first, "cannot return reference not derived from elided parameter"))
+                }
+            }
         }
         if actual != scope.return_type { return Err(c.issue(node.first, "return type mismatch")) }
         return Ok(true)
@@ -1061,7 +1162,7 @@ fn (c: &Checked) check() -> Result<[]int, imports::ParseError> {
     for _ in c.tree.nodes { push(&mut types, 0) }
     let mut scope = Scope {
         locals: [], visible: 0, loop_depth: 0, return_type: 0, types: types,
-        name_uses: c.local_name_uses(), loans: [], loan_count: 0, block_end: 0, loop_locals: 0,
+        name_uses: c.local_name_uses(), loans: [], loan_count: 0, block_end: 0, loop_locals: 0, elided_local: -1,
     }
     let mut i = 0
     for header_index, header in c.headers {
@@ -1071,7 +1172,7 @@ fn (c: &Checked) check() -> Result<[]int, imports::ParseError> {
         let start = c.tree.nodes[root].first
         scope.visible = 0
         scope.return_type = c.type_at(header.return_type_token)?
-        if is_reference(scope.return_type) { return Err(c.issue(start, "returning references is outside the bootstrap subset")) }
+        scope.elided_local = c.elided_param_index(header_index)?
         if header.method {
             let receiver_type = c.type_at(header.receiver_type_token)?
             let binding = &c.graph.input.tokens[header.receiver_name_token]

@@ -399,7 +399,7 @@ func TestBootstrapSemanticChecker(t *testing.T) {
 		{"loop control", "fn main() { break }", "loop control outside a loop"},
 		{"bad index", "fn main() { let xs = [1]; println(xs[false]) }", "index or bound must be int"},
 		{"mixed slice", "fn main() { let xs = [1, true] }", "slice element type mismatch"},
-		{"unsupported local mutable reference", "struct Box { value: int } fn main() { let mut b = Box { value: 1 }; let r = &mut b }", "local mutable reference bindings are outside"},
+		{"copy mutable reference", "struct Box { value: int } fn main() { let mut b = Box { value: 1 }; let r = &mut b; let r2 = r; r2.value = 2 }", "mutable reference"},
 		{"missing import", `import a "a.gors" fn main() {}`, "could not read module"},
 	}
 	for _, tc := range cases {

@@ -21,7 +21,7 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
 
 	g.line("package main")
 	g.line("")
-	g.line("import (\"fmt\"; \"os\")")
+	g.line("import (\"fmt\"; \"os\"; \"strconv\")")
 	mono := sema.MonoTypes(info)
 	if info.UsesNativeC {
 		g.line("import (\"os/exec\"; \"path/filepath\"; \"runtime\")")
@@ -42,6 +42,10 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
         os.Exit(1)
     }
     return i
+}
+
+func __gors_fmt_float(v float64) string {
+    return strconv.FormatFloat(v, 'g', 15, 64)
 }
 
 func __gors_assert(condition bool, message string) {
@@ -132,8 +136,9 @@ func __gors_string_slice(s string, low, high int64) string {
 		g.genFunc(fn)
 	}
 
-	// fmt is always imported; keep it referenced even if unused.
+	// fmt and strconv are always imported; keep them referenced even if unused.
 	g.line("var _ = fmt.Println")
+	g.line("var _ = strconv.FormatFloat")
 
 	return g.out.String(), nil
 }
@@ -645,45 +650,9 @@ func (g *gen) rawExpr(e ast.Expr) string {
 		t := g.info.ExprTypes[ex.Value]
 		valTmp := g.temp()
 		g.line("var %s %s = %s", valTmp, goType(t), g.expr(ex.Value))
-		cond := valTmp + ".some"
-		if _, ok := t.(*sema.ResultT); ok {
-			cond = valTmp + ".ok"
-		}
-		if ex.Arms[0].Kind == "None" || ex.Arms[0].Kind == "Err" {
-			cond = "!" + cond
-		}
-		g.line("if %s {", cond)
-		for i, arm := range ex.Arms {
-			if i > 0 {
-				g.line("} else {")
-			}
-			g.ind++
-			g.push()
-			if g.info.MatchTypes[arm] != nil {
-				field := "val"
-				if arm.Kind == "Err" {
-					field = "err"
-				}
-				name := mangle(arm.Name)
-				if name == "_" {
-					g.line("_ = %s.%s", valTmp, field)
-				} else {
-					g.line("%s := %s.%s", name, valTmp, field)
-					g.line("_ = %s", name)
-				}
-			}
-			if arm.Body != nil {
-				for _, s := range arm.Body.Stmts {
-					g.genStmt(s)
-				}
-			}
-			if arm.Expr != nil {
-				g.line("%s = %s", tmp, g.expr(arm.Expr))
-			}
-			g.pop()
-			g.ind--
-		}
-		g.line("}")
+		g.genArmChain(ex.Arms, 0, valTmp, t, func(arm *ast.MatchArm) {
+			g.genMatchArmValue(arm, tmp)
+		})
 		return tmp
 
 	case *ast.Unary:
@@ -811,8 +780,10 @@ func (g *gen) call(ex *ast.Call) string {
 		case "native_c":
 			source := g.expr(ex.Args[0])
 			output := g.expr(ex.Args[1])
-			args := g.expr(ex.Args[2])
-			return "__gors_native_c(" + source + ", " + output + ", " + args + ")"
+			cc := g.expr(ex.Args[2])
+			opt := g.expr(ex.Args[3])
+			args := g.expr(ex.Args[4])
+			return "__gors_native_c(" + source + ", " + output + ", " + cc + ", " + opt + ", " + args + ")"
 		case "len":
 			if len(ex.Args) == 1 {
 				if _, isSlice := g.info.ExprTypes[ex.Args[0]].(*sema.Slice); isSlice {
@@ -873,8 +844,12 @@ func (g *gen) printArgs(args []ast.Expr) string {
 	for i, a := range args {
 		s := g.expr(a)
 		if t, ok := g.info.ExprTypes[a]; ok {
-			if _, isPtr := t.(*sema.Ptr); isPtr {
+			if p, isPtr := t.(*sema.Ptr); isPtr {
 				s = "*(" + s + ")"
+				t = p.Elem
+			}
+			if b, isBasic := t.(*sema.Basic); isBasic && b.Name == "float" {
+				s = "__gors_fmt_float(" + s + ")"
 			}
 		}
 		parts[i] = s
@@ -926,42 +901,135 @@ func sortStrings(s []string) {
 	}
 }
 
+// goBind is a value a match pattern binds.
+type goBind struct {
+	name string
+	typ  sema.Type
+	expr string
+}
+
+// patternCond lowers p against the Go expression subject of type t.
+func (g *gen) patternCond(p ast.Pattern, subject string, t sema.Type, binds *[]goBind) []string {
+	switch pt := p.(type) {
+	case *ast.WildcardPat:
+		*binds = append(*binds, goBind{name: "_", typ: t, expr: subject})
+		return nil
+
+	case *ast.BindingPat:
+		*binds = append(*binds, goBind{name: pt.Name, typ: t, expr: subject})
+		return nil
+
+	case *ast.LiteralPat:
+		return []string{"(" + subject + " == " + g.expr(pt.Value) + ")"}
+
+	case *ast.VariantPat:
+		payload, hasPayload, ok := sema.VariantPayload(t, pt.Kind)
+		if !ok {
+			return nil
+		}
+		var cond, field string
+		switch t.(type) {
+		case *sema.OptionT:
+			if pt.Kind == "Some" {
+				cond, field = subject+".some", "val"
+			} else {
+				cond = "!" + subject + ".some"
+			}
+		case *sema.ResultT:
+			if pt.Kind == "Ok" {
+				cond, field = subject+".ok", "val"
+			} else {
+				cond, field = "!"+subject+".ok", "err"
+			}
+		}
+		conds := []string{cond}
+		if hasPayload && pt.Arg != nil {
+			conds = append(conds, g.patternCond(pt.Arg, subject+"."+field, payload, binds)...)
+		}
+		return conds
+	}
+	return nil
+}
+
+// bindPattern declares the bindings of a match arm in the current scope.
+func (g *gen) bindPattern(binds []goBind) {
+	for _, b := range binds {
+		if b.name == "_" {
+			g.line("_ = %s", b.expr)
+			continue
+		}
+		name := mangle(b.name)
+		g.line("%s := %s", name, b.expr)
+		g.declare(name)
+	}
+}
+
+// genArmChain emits arms[idx:] as an if/else chain. The last arm becomes the
+// unconditional else, so a match whose arms all return is itself a terminating
+// statement for the Go compiler. A guarded arm nests the remaining chain in
+// its else branch, which is what lets a failed guard fall through.
+func (g *gen) genArmChain(arms []*ast.MatchArm, idx int, subject string, t sema.Type, emit func(*ast.MatchArm)) {
+	arm := arms[idx]
+	var binds []goBind
+	conds := g.patternCond(arm.Pat, subject, t, &binds)
+	if idx == len(arms)-1 || len(conds) == 0 {
+		g.push()
+		g.bindPattern(binds)
+		emit(arm)
+		g.emitUnused()
+		g.pop()
+		return
+	}
+	g.line("if %s {", strings.Join(conds, " && "))
+	g.ind++
+	g.push()
+	g.bindPattern(binds)
+	if arm.Guard != nil {
+		g.line("if %s {", g.expr(arm.Guard))
+		g.ind++
+		g.push()
+		emit(arm)
+		g.emitUnused()
+		g.pop()
+		g.ind--
+		g.line("} else {")
+		g.ind++
+		g.genArmChain(arms, idx+1, subject, t, emit)
+		g.ind--
+		g.line("}")
+	} else {
+		emit(arm)
+	}
+	g.emitUnused()
+	g.pop()
+	g.ind--
+	g.line("} else {")
+	g.ind++
+	g.genArmChain(arms, idx+1, subject, t, emit)
+	g.ind--
+	g.line("}")
+}
+
 func (g *gen) genMatch(st *ast.MatchStmt) {
 	t := g.info.ExprTypes[st.Value]
 	tmp := g.temp()
 	g.line("var %s %s = %s", tmp, goType(t), g.expr(st.Value))
-	cond := tmp + ".some"
-	if _, ok := t.(*sema.ResultT); ok {
-		cond = tmp + ".ok"
-	}
-	if st.Arms[0].Kind == "None" || st.Arms[0].Kind == "Err" {
-		cond = "!" + cond
-	}
-	g.line("if %s {", cond)
-	for i, arm := range st.Arms {
-		if i > 0 {
-			g.line("} else {")
-		}
-		g.ind++
-		g.push()
-		if g.info.MatchTypes[arm] != nil {
-			field := "val"
-			if arm.Kind == "Err" {
-				field = "err"
-			}
-			name := mangle(arm.Name)
-			if name == "_" {
-				g.line("_ = %s.%s", tmp, field)
-			} else {
-				g.line("%s := %s.%s", name, tmp, field)
-				g.line("_ = %s", name)
-			}
-		}
+	g.genArmChain(st.Arms, 0, tmp, t, func(arm *ast.MatchArm) {
 		for _, s := range arm.Body.Stmts {
 			g.genStmt(s)
 		}
-		g.pop()
-		g.ind--
-	}
-	g.line("}")
+	})
 }
+
+// genMatchArmValue emits the value an arm of a match expression produces.
+func (g *gen) genMatchArmValue(arm *ast.MatchArm, dst string) {
+	if arm.Body != nil {
+		for _, s := range arm.Body.Stmts {
+			g.genStmt(s)
+		}
+	}
+	if arm.Expr != nil {
+		g.line("%s = %s", dst, g.expr(arm.Expr))
+	}
+}
+

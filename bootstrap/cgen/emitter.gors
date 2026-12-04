@@ -309,8 +309,10 @@ fn emit_call(out: &mut Output, program: &sema::Checked, id: int) -> Result<strin
     if program.word(tok.start, tok.end, [110, 97, 116, 105, 118, 101, 95, 99]) { // native_c
         let source = emit_expr(out, program, node.children[1])?
         let output = emit_expr(out, program, node.children[2])?
-        let argv = emit_typed_expr(out, program, node.children[3], "boot_strings")?
-        return Ok(out.save("boot_native_c(" + source + ", " + output + ", " + argv + ")"))
+        let cc = emit_expr(out, program, node.children[3])?
+        let opt = emit_expr(out, program, node.children[4])?
+        let argv = emit_typed_expr(out, program, node.children[5], "boot_strings")?
+        return Ok(out.save("boot_native_c(" + source + ", " + output + ", " + cc + ", " + opt + ", " + argv + ")"))
     }
     if program.word(tok.start, tok.end, [112, 117, 115, 104]) { // push
         let slice = emit_expr(out, program, node.children[1])?

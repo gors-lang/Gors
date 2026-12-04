@@ -249,8 +249,11 @@ func (m *module) resolve() error {
 				expr(e.Value)
 				for _, a := range e.Arms {
 					scopes = append(scopes, map[string]bool{})
-					if a.Name != "" {
-						scopes[len(scopes)-1][a.Name] = true
+					for _, name := range ast.PatternBindings(a.Pat) {
+						scopes[len(scopes)-1][name] = true
+					}
+					if a.Guard != nil {
+						expr(a.Guard)
 					}
 					if a.Body != nil {
 						for _, s := range a.Body.Stmts {
@@ -314,7 +317,15 @@ func (m *module) resolve() error {
 			case *ast.MatchStmt:
 				expr(s.Value)
 				for _, a := range s.Arms {
-					block(a.Body, a.Name)
+					if a.Guard != nil {
+						scopes = append(scopes, map[string]bool{})
+						for _, name := range ast.PatternBindings(a.Pat) {
+							scopes[len(scopes)-1][name] = true
+						}
+						expr(a.Guard)
+						scopes = scopes[:len(scopes)-1]
+					}
+					block(a.Body, ast.PatternBindings(a.Pat)...)
 				}
 			case *ast.Block:
 				block(s)
