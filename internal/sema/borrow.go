@@ -28,6 +28,8 @@ type varState struct {
 	mut     bool
 	moved   bool
 	movedAt token.Pos
+	// paths records fields moved out of a partially moved value.
+	paths map[string]bool
 }
 
 type loan struct {
@@ -398,6 +400,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 		}
 		if whole {
 			v.moved = false
+			v.paths = nil
 		} else if !wasMoved && v.moved {
 			b.errf("E200", st.Target.Pos(), "use of moved value %q", root)
 		}
@@ -449,16 +452,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 		bodyMoved, _ := b.snapshot()
 		// The body may run zero times or many times: keep the union of
 		// pre-loop loans and pre-loop moved flags.
-		merged := map[string]moveState{}
-		for k, v := range beforeMoved {
-			merged[k] = v
-		}
-		for k, v := range bodyMoved {
-			if v.moved {
-				merged[k] = v
-			}
-		}
-		b.restore(merged, beforeLoans)
+		b.restore(mergeMoved(beforeMoved, bodyMoved), beforeLoans)
 
 	case *ast.ForStmt:
 		owners := map[*varState]bool{}
@@ -500,16 +494,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 		b.popScope()
 
 		bodyMoved, _ := b.snapshot()
-		merged := map[string]moveState{}
-		for k, v := range beforeMoved {
-			merged[k] = v
-		}
-		for k, v := range bodyMoved {
-			if v.moved {
-				merged[k] = v
-			}
-		}
-		b.restore(merged, beforeLoans)
+		b.restore(mergeMoved(beforeMoved, bodyMoved), beforeLoans)
 
 	case *ast.BreakStmt, *ast.ContinueStmt:
 
@@ -540,11 +525,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 				continue
 			}
 			moved, ls := b.snapshot()
-			for name, state := range moved {
-				if old, ok := merged[name]; !ok || !old.moved {
-					merged[name] = state
-				}
-			}
+			merged = mergeMoved(merged, moved)
 			mergedLoans = mergeLoans(mergedLoans, ls)
 		}
 		b.restore(merged, mergedLoans)
@@ -636,13 +617,55 @@ func (b *borrowChecker) checkMatchArm(arm *ast.MatchArm, move bool) {
 type moveState struct {
 	moved bool
 	pos   token.Pos
+	paths map[string]bool
+}
+
+func clonePaths(paths map[string]bool) map[string]bool {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(paths))
+	for k := range paths {
+		out[k] = true
+	}
+	return out
+}
+
+func (m moveState) clone() moveState {
+	return moveState{moved: m.moved, pos: m.pos, paths: clonePaths(m.paths)}
+}
+
+// mergeMoved unions two states that both reach the next statement: a value or
+// field moved on either path counts as moved afterwards.
+func mergeMoved(before, after map[string]moveState) map[string]moveState {
+	out := make(map[string]moveState, len(before))
+	for k, v := range before {
+		out[k] = v.clone()
+	}
+	for k, v := range after {
+		cur := out[k]
+		if v.moved {
+			cur.moved = true
+			cur.pos = v.pos
+		}
+		if len(v.paths) > 0 {
+			if cur.paths == nil {
+				cur.paths = map[string]bool{}
+			}
+			for p := range v.paths {
+				cur.paths[p] = true
+			}
+		}
+		out[k] = cur
+	}
+	return out
 }
 
 func (b *borrowChecker) snapshot() (map[string]moveState, []*loan) {
 	moved := map[string]moveState{}
 	for _, sc := range b.scopes {
 		for name, st := range sc {
-			moved[name] = moveState{st.moved, st.movedAt}
+			moved[name] = moveState{moved: st.moved, pos: st.movedAt, paths: clonePaths(st.paths)}
 		}
 	}
 	loans := make([]*loan, len(b.loans))
@@ -656,6 +679,7 @@ func (b *borrowChecker) restore(moved map[string]moveState, loans []*loan) {
 			if m, ok := moved[name]; ok {
 				st.moved = m.moved
 				st.movedAt = m.pos
+				st.paths = clonePaths(m.paths)
 			}
 		}
 	}
@@ -707,7 +731,11 @@ func (b *borrowChecker) checkExpr(e ast.Expr, moveCtx bool) {
 	case *ast.Unary:
 		b.checkExpr(ex.X, false)
 		if ex.Op == "*" && moveCtx && !IsCopy(b.typeOf(ex)) {
-			b.errf("E208", ex.At, "cannot move out of a borrowed value")
+			if _, boxed := b.typeOf(ex.X).(*BoxT); boxed {
+				b.errf("E208", ex.At, "cannot move out of Box; call unbox instead")
+			} else {
+				b.errf("E208", ex.At, "cannot move out of a borrowed value")
+			}
 		}
 
 	case *ast.Binary:
@@ -722,18 +750,28 @@ func (b *borrowChecker) checkExpr(e ast.Expr, moveCtx bool) {
 		b.callEnd = saved
 
 	case *ast.Field:
-		b.checkExpr(ex.X, false)
+		b.checkFieldBase(ex.X)
 		if moveCtx && !IsCopy(b.typeOf(ex)) {
-			if root, ok := rootIdent(ex.X); ok {
+			if b.moveThroughBox(ex.X, ex.At) {
+				break
+			}
+			if key, ok := fieldPath(ex); ok {
+				b.moveField(key, ex.At)
+			} else if root, ok := rootIdent(ex.X); ok {
 				b.moveOut(root, ex.At)
 			}
 			b.info.Moves[ex] = true
+		} else if key, ok := fieldPath(ex); ok {
+			b.readField(key, ex.At)
 		}
 
 	case *ast.Index:
 		b.checkExpr(ex.X, false)
 		b.checkExpr(ex.Idx, false)
 		if moveCtx && !IsCopy(b.typeOf(ex)) {
+			if b.moveThroughBox(ex.X, ex.At) {
+				break
+			}
 			if root, ok := rootIdent(ex.X); ok {
 				b.moveOut(root, ex.At)
 			}
@@ -785,11 +823,7 @@ func (b *borrowChecker) checkExpr(e ast.Expr, moveCtx bool) {
 			b.restore(before, loans)
 			b.checkMatchArm(arm, moveCtx)
 			moved, ls := b.snapshot()
-			for name, state := range moved {
-				if old, ok := merged[name]; !ok || !old.moved {
-					merged[name] = state
-				}
-			}
+			merged = mergeMoved(merged, moved)
 			mergedLoans = mergeLoans(mergedLoans, ls)
 		}
 		b.restore(merged, mergedLoans)
@@ -826,6 +860,11 @@ func (b *borrowChecker) checkCall(c *ast.Call) {
 					b.borrowPlace(c.Args[0], true, c.Args[0].Pos(), "")
 				}
 				b.checkExpr(c.Args[1], true)
+			}
+			return
+		case "box", "unbox":
+			for _, a := range c.Args {
+				b.checkExpr(a, true)
 			}
 			return
 		}
@@ -927,13 +966,111 @@ func (b *borrowChecker) readIdent(name string, pos token.Pos) {
 		b.errf("E200", pos, "use of moved value %q", name)
 		return
 	}
+	if len(st.paths) > 0 {
+		b.errf("E200", pos, "use of partially moved value %q", name)
+		return
+	}
 	if l := b.activeLoan(name, true); l != nil {
 		b.errf("E202", pos, "cannot use %q while it is mutably borrowed", name)
 	}
 }
 
-func (b *borrowChecker) moveOut(name string, pos token.Pos) {
-	st := b.lookup(name)
+// checkFieldBase validates the base of a field access. A partial move of one
+// field must not block reading a different field.
+func (b *borrowChecker) checkFieldBase(e ast.Expr) {
+	if id, ok := e.(*ast.Ident); ok {
+		st := b.lookup(id.Name)
+		if st == nil {
+			b.checkExpr(e, false)
+			return
+		}
+		if st.moved {
+			b.errf("E200", id.At, "use of moved value %q", id.Name)
+			return
+		}
+		if l := b.activeLoan(id.Name, true); l != nil {
+			b.errf("E202", id.At, "cannot use %q while it is mutably borrowed", id.Name)
+		}
+		return
+	}
+	b.checkExpr(e, false)
+}
+
+// fieldPath renders the place a field expression names, such as "node.left".
+func fieldPath(e ast.Expr) (string, bool) {
+	switch ex := e.(type) {
+	case *ast.Ident:
+		return ex.Name, true
+	case *ast.Field:
+		base, ok := fieldPath(ex.X)
+		if !ok {
+			return "", false
+		}
+		return base + "." + ex.Name, true
+	}
+	return "", false
+}
+
+func (b *borrowChecker) readField(key string, pos token.Pos) {
+	root := key
+	for i := 0; i < len(key); i++ {
+		if key[i] == '.' {
+			root = key[:i]
+			break
+		}
+	}
+	st := b.lookup(root)
+	if st == nil {
+		return
+	}
+	if st.moved || st.paths[key] {
+		b.errf("E200", pos, "use of moved value %q", key)
+	}
+}
+
+func (b *borrowChecker) moveField(key string, pos token.Pos) {
+	root := key
+	for i := 0; i < len(key); i++ {
+		if key[i] == '.' {
+			root = key[:i]
+			break
+		}
+	}
+	st := b.lookup(root)
+	if st == nil {
+		return
+	}
+	if _, borrowed := st.typ.(*Ptr); borrowed {
+		b.errf("E208", pos, "cannot move out of borrowed value %q", root)
+		return
+	}
+	if st.moved {
+		b.errf("E200", pos, "use of moved value %q", root)
+		return
+	}
+	for _, owners := range b.loopOwners {
+		if owners[st] {
+			b.errf("E212", pos, "cannot move %q declared outside a repeating loop", root)
+			return
+		}
+	}
+	if st.paths == nil {
+		st.paths = map[string]bool{}
+	}
+	st.paths[key] = true
+}
+
+// moveThroughBox reports an error when a field or element is moved out of a
+// Box, which would leave the cell owning a value that already left it.
+func (b *borrowChecker) moveThroughBox(base ast.Expr, pos token.Pos) bool {
+	if _, boxed := b.typeOf(base).(*BoxT); boxed {
+		b.errf("E208", pos, "cannot move out of Box; call unbox first")
+		return true
+	}
+	return false
+}
+
+func (b *borrowChecker) moveOut(name string, pos token.Pos) {	st := b.lookup(name)
 	if st == nil {
 		return
 	}
@@ -957,6 +1094,7 @@ func (b *borrowChecker) moveOut(name string, pos token.Pos) {
 	}
 	st.moved = true
 	st.movedAt = pos
+	st.paths = nil
 }
 
 func (b *borrowChecker) newBorrow(addr *ast.AddrOf, borrower string) {

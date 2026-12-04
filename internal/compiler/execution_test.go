@@ -160,6 +160,53 @@ func TestBackendExecution(t *testing.T) {
  fn consume(ok: bool) -> string { match choose(ok) { Err(e) => { return e }, Ok(v) => { return v } } }
  fn main() { println(consume(true)); println(consume(false)) }`, "yes\nno\n", false},
 		{"match wildcard binding", `fn main() { match Some("drop") { Some(_) => {}, None => {} }; let r: Result<string,string> = Err("drop"); match r { Ok(_) => {}, Err(_) => {} } }`, "", false},
+		{"box recursive list", `struct Node { value: int, next: Option<Box<Node>> }
+fn cons(head: Option<Box<Node>>, value: int) -> Option<Box<Node>> {
+	return Some(box(Node { value: value, next: head }));
+}
+fn sum(head: Option<Box<Node>>) -> int {
+	match head {
+		Some(node) => {
+			let owned = unbox(node);
+			return owned.value + sum(owned.next);
+		},
+		None => { return 0 },
+	}
+}
+fn main() {
+	let empty: Option<Box<Node>> = None;
+	let three = cons(cons(cons(empty, 1), 2), 3);
+	println(sum(three));
+	let leaf = box(41);
+	println(*leaf + 1);
+	println(unbox(leaf));
+}`, "6\n42\n41\n", false},
+		{"box tree drops both branches", `struct Tree { label: string, left: Option<Box<Tree>>, right: Option<Box<Tree>> }
+fn leaf(label: string) -> Box<Tree> { return box(Tree { label: label, left: None, right: None }); }
+fn node(label: string, left: Option<Box<Tree>>, right: Option<Box<Tree>>) -> Box<Tree> {
+	return box(Tree { label: label, left: left, right: right });
+}
+fn size(t: Box<Tree>) -> int {
+	let owned = unbox(t);
+	let mut total = 1;
+	match owned.left {
+		Some(l) => { total = total + size(l) },
+		None => {},
+	};
+	match owned.right {
+		Some(r) => { total = total + size(r) },
+		None => {},
+	};
+	return total;
+}
+fn main() {
+	let tree = node("root", Some(leaf("a")), Some(node("b", Some(leaf("c")), None)));
+	println(size(tree));
+	let text = box("payload");
+	println(*text);
+	println(unbox(text));
+}`, "4\npayload\npayload\n", false},
+
 		{"match nested patterns", `fn main() {
 	let inner: Option<string> = Some("deep");
 	let outer: Option<Option<string>> = Some(inner);

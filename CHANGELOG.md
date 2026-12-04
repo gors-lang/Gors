@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added `Box<T>`, a single-owner heap cell, so a type can refer to itself:
+  `struct Node { value: int, next: Option<Box<Node>> }`. `box(value)` allocates,
+  `unbox(cell)` consumes the cell and returns the value, and `*cell` names the
+  stored value. The C backend emits drop glue that frees a cell after its
+  contents, so recursive values release their whole tree.
+- Ownership tracking now records which fields were moved instead of treating the
+  whole value as moved, so `tree.left` and `tree.right` can both be consumed.
 - `match` takes arbitrary patterns: nested destructuring (`Some(Some(x))`),
   a catch-all `_`, whole-value bindings (`value =>`), and literal patterns on
   `int`, `float`, `bool`, and `string`. Guards (`Some(x) if x > 0 =>`) refine an

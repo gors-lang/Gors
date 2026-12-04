@@ -45,6 +45,12 @@ type OptionT struct{ Elem Type }
 
 func (t *OptionT) String() string { return "Option<" + t.Elem.String() + ">" }
 
+// BoxT is Box<T>: a single-owner heap cell. It breaks the cycle that would
+// otherwise make a recursive type infinitely large.
+type BoxT struct{ Elem Type }
+
+func (t *BoxT) String() string { return "Box<" + t.Elem.String() + ">" }
+
 // ResultT is Result<T, E>.
 type ResultT struct{ Ok, Err Type }
 
@@ -97,6 +103,8 @@ func IsCopy(t Type) bool {
 		return tt.Name != "string"
 	case *Ptr:
 		return true
+	case *BoxT:
+		return false
 	default:
 		return false
 	}

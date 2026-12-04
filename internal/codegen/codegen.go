@@ -36,7 +36,11 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
 	g.line("")
 
 	// Match the C backend's checked-index diagnostic and exit status.
-	g.out.WriteString(`func __gors_index[T any](xs []T, i int64) int64 {
+	g.out.WriteString(`func __gors_box[T any](v T) *T {
+    return &v
+}
+
+func __gors_index[T any](xs []T, i int64) int64 {
     if i < 0 || i >= int64(len(xs)) {
         fmt.Fprintf(os.Stderr, "gors: index %d out of bounds (len %d)\n", i, len(xs))
         os.Exit(1)
@@ -795,6 +799,14 @@ func (g *gen) call(ex *ast.Call) string {
 			ptr := g.temp()
 			g.line("%s := %s", ptr, g.expr(ex.Args[0]))
 			return "*" + ptr + " = append(*" + ptr + ", " + g.expr(ex.Args[1]) + ")"
+		case "box":
+			bt, ok := g.info.ExprTypes[ex].(*sema.BoxT)
+			if !ok {
+				return "/* box */"
+			}
+			return "__gors_box[" + goType(bt.Elem) + "](" + g.expr(ex.Args[0]) + ")"
+		case "unbox":
+			return "*(" + g.expr(ex.Args[0]) + ")"
 
 		}
 	}
@@ -879,6 +891,8 @@ func goType(t sema.Type) string {
 		return "[]" + goType(tt.Elem)
 	case *sema.OptionT, *sema.ResultT:
 		return sema.MonoName(tt)
+	case *sema.BoxT:
+		return "*" + goType(tt.Elem)
 	}
 	return "int64"
 }

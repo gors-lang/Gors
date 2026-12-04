@@ -1,0 +1,49 @@
+// A singly linked list built from Box<Node>.
+//
+// A struct cannot contain itself directly: that type would be infinitely
+// large. Box<T> puts the value behind a single-owner heap pointer, which makes
+// the size known and lets the type refer to itself.
+
+struct Node {
+    value: int,
+    next: Option<Box<Node>>,
+}
+
+fn cons(head: Option<Box<Node>>, value: int) -> Option<Box<Node>> {
+    return Some(box(Node { value: value, next: head }));
+}
+
+fn sum(head: Option<Box<Node>>) -> int {
+    match head {
+        Some(node) => {
+            let owned = unbox(node);
+            return owned.value + sum(owned.next);
+        },
+        None => { return 0 },
+    }
+}
+
+fn length(head: Option<Box<Node>>) -> int {
+    match head {
+        Some(node) => {
+            let owned = unbox(node);
+            return 1 + length(owned.next);
+        },
+        None => { return 0 },
+    }
+}
+
+fn main() {
+    let empty: Option<Box<Node>> = None;
+    let mut list = cons(empty, 1);
+    list = cons(list, 2);
+    list = cons(list, 3);
+
+    println("length:", length(list));
+
+    // A Box can also hold a single value. `*boxed` reads it, `unbox` consumes
+    // the cell and returns the value.
+    let boxed = box(41);
+    println("read:", *boxed + 1);
+    println("unboxed:", unbox(boxed));
+}

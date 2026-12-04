@@ -60,11 +60,33 @@ The entry file's `main` takes either zero parameters or one `[]string` parameter
 
 ## Types and expressions
 
-GoRs supports 64-bit `int` and `float`, `bool`, `string`, structs, `[]T`, `Option<T>`, `Result<T, E>`, and local references `&T` and `&mut T`.
+GoRs supports 64-bit `int` and `float`, `bool`, `string`, structs, `[]T`, `Option<T>`, `Result<T, E>`, `Box<T>`, and local references `&T` and `&mut T`.
 
 Expressions include arithmetic, comparisons, `&&`, `||`, `!`, field access, calls, indexing, and string concatenation with `+`. `&&` and `||` evaluate the right operand only when needed. Call arguments evaluate left to right, including when an argument uses `?`.
 
-Recursive types, user-defined generics, and implicit conversions are unavailable in v0.1. Integer overflow behavior and exact floating-point output formatting can vary by backend.
+User-defined generics and implicit conversions are unavailable in v0.1. Integer overflow behavior and exact floating-point output formatting can vary by backend.
+
+### Box and recursive types
+
+`Box<T>` is a single-owner heap cell. It exists so a type can refer to itself: a struct that contained its own type directly would be infinitely large, while `Box` gives it a known size.
+
+```rust
+struct Node {
+    value: int,
+    next: Option<Box<Node>>,
+}
+
+fn cons(head: Option<Box<Node>>, value: int) -> Option<Box<Node>> {
+    return Some(box(Node { value: value, next: head }));
+}
+```
+
+- `box(value)` allocates a cell and moves `value` into it.
+- `unbox(cell)` consumes the cell, frees it, and returns the value.
+- `*cell` names the stored value. Reading it is allowed when `T` is `int`, `float`, or `bool`. Moving a value out of a cell is an error, because the cell would keep a value that already left; call `unbox` instead.
+- Fields are reachable through a `Box` with the usual `.`, and the cell is dropped with its contents when its owner goes out of scope.
+
+Boxes cannot hold references: `Box<&T>` is an error.
 
 ```rust
 fn sum(xs: []int) -> int {

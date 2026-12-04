@@ -192,6 +192,10 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
 		}
 	}
 	for _, t := range mono {
+		if box, ok := t.(*sema.BoxT); ok {
+			g.line("[[maybe_unused]] static void %s_drop(%s** p);", sema.MonoName(box), cType(box.Elem))
+			continue
+		}
 		if ownsValue(t) {
 			g.line("[[maybe_unused]] static void %s_drop(%s* p);", sema.MonoName(t), sema.MonoName(t))
 		}
@@ -211,6 +215,10 @@ func Generate(prog *ast.Program, info *sema.Info) (string, error) {
 		}
 	}
 	for _, t := range mono {
+		if box, ok := t.(*sema.BoxT); ok {
+			g.genBoxHelpers(box)
+			continue
+		}
 		if ownsValue(t) {
 			g.genMonoDrop(t)
 		}
@@ -393,6 +401,8 @@ func (g *gen) emitDrop(name string, t sema.Type) {
 		if ownsValue(tt) {
 			g.line("%s_drop(&%s);", sema.MonoName(tt), name)
 		}
+	case *sema.BoxT:
+		g.line("%s_drop(&%s);", sema.MonoName(tt), name)
 	}
 }
 
@@ -453,6 +463,8 @@ func ownsValue(t sema.Type) bool {
 		return ownsValue(tt.Elem)
 	case *sema.ResultT:
 		return ownsValue(tt.Ok) || ownsValue(tt.Err)
+	case *sema.BoxT:
+		return true
 	}
 	return false
 }
@@ -495,7 +507,7 @@ func (g *gen) topoSort(prog *ast.Program, mono []sema.Type) []sema.Type {
 			return
 		}
 		switch t.(type) {
-		case *sema.Basic, *sema.Ptr, *sema.Void:
+		case *sema.Basic, *sema.Ptr, *sema.Void, *sema.BoxT:
 			return
 		}
 		key := typeName(t)
@@ -637,8 +649,67 @@ func (g *gen) genMonoDrop(t sema.Type) {
 	g.line("")
 }
 
-func (g *gen) emitFieldDrop(expr string, t sema.Type) {
+// genBoxHelpers emits the drop, allocation, and move-out helpers of Box<T>.
+// A Box is a raw T*, so it needs no type definition of its own.
+func (g *gen) genBoxHelpers(box *sema.BoxT) {
+	name := sema.MonoName(box)
+	elem := cType(box.Elem)
+
+	g.line("[[maybe_unused]] static void %s_drop(%s** p) {", name, elem)
+	g.ind++
+	g.line("if (*p == 0) { return; }")
+	if ownsValue(box.Elem) {
+		g.dropPointer("*p", box.Elem)
+	}
+	g.line("gors_free(*p);")
+	g.line("*p = 0;")
+	g.ind--
+	g.line("}")
+	g.line("")
+
+	g.line("[[maybe_unused]] static %s* %s_new(%s v) {", elem, name, elem)
+	g.ind++
+	g.line("%s* p = (%s*)gors_malloc(sizeof(%s));", elem, elem, elem)
+	g.line("*p = v;")
+	g.line("return p;")
+	g.ind--
+	g.line("}")
+	g.line("")
+
+	g.line("[[maybe_unused]] static %s %s_take(%s* p) {", elem, name, elem)
+	g.ind++
+	g.line("%s v = *p;", elem)
+	g.line("gors_free(p);")
+	g.line("return v;")
+	g.ind--
+	g.line("}")
+	g.line("")
+}
+
+// dropPointer drops the value a pointer refers to. ptr is an expression of
+// type T*.
+func (g *gen) dropPointer(ptr string, t sema.Type) {
 	switch tt := t.(type) {
+	case *sema.Basic:
+		if tt.Name == "string" {
+			g.line("gors_str_drop(*%s);", ptr)
+		}
+	case *sema.Slice:
+		g.line("%s_drop(%s);", sema.MonoName(tt), ptr)
+	case *sema.StructT:
+		if structOwns(tt) {
+			g.line("%s_drop(%s);", mangle(tt.Name), ptr)
+		}
+	case *sema.OptionT, *sema.ResultT:
+		if ownsValue(tt) {
+			g.line("%s_drop(%s);", sema.MonoName(tt), ptr)
+		}
+	case *sema.BoxT:
+		g.line("%s_drop(%s);", sema.MonoName(tt), ptr)
+	}
+}
+
+func (g *gen) emitFieldDrop(expr string, t sema.Type) {	switch tt := t.(type) {
 	case *sema.Basic:
 		if tt.Name == "string" {
 			g.line("gors_str_drop(%s);", expr)
@@ -653,6 +724,8 @@ func (g *gen) emitFieldDrop(expr string, t sema.Type) {
 		if ownsValue(tt) {
 			g.line("%s_drop(&%s);", sema.MonoName(tt), expr)
 		}
+	case *sema.BoxT:
+		g.line("%s_drop(&%s);", sema.MonoName(tt), expr)
 	}
 }
 
@@ -1353,7 +1426,7 @@ func (g *gen) place(e ast.Expr) string {
 		return mangle(ex.Name)
 	case *ast.Field:
 		sep := "."
-		if _, ok := g.info.ExprTypes[ex.X].(*sema.Ptr); ok {
+		if indirect(g.info.ExprTypes[ex.X]) {
 			sep = "->"
 		}
 		return "(" + g.place(ex.X) + ")" + sep + mangle(ex.Name)
@@ -1362,7 +1435,7 @@ func (g *gen) place(e ast.Expr) string {
 		idx := g.temp()
 		g.line("int64_t %s = %s;", idx, g.expr(ex.Idx))
 		dot := "."
-		if _, isPtr := g.info.ExprTypes[ex.X].(*sema.Ptr); isPtr {
+		if indirect(g.info.ExprTypes[ex.X]) {
 			dot = "->"
 		}
 		g.line("gors_bounds(%s, (%s)%slen);", idx, base, dot)
@@ -1543,7 +1616,7 @@ func (g *gen) rawExpr(e ast.Expr) string {
 
 	case *ast.Field:
 		sep := "."
-		if _, isPtr := g.info.ExprTypes[ex.X].(*sema.Ptr); isPtr {
+		if indirect(g.info.ExprTypes[ex.X]) {
 			sep = "->"
 		}
 		return g.expr(ex.X) + sep + mangle(ex.Name)
@@ -1714,6 +1787,18 @@ func (g *gen) call(ex *ast.Call) string {
 			g.line("%s %s = %s;", cType(g.info.ExprTypes[ex.Args[0]]), ptr, g.expr(ex.Args[0]))
 			sl := g.info.ExprTypes[ex.Args[0]].(*sema.Ptr).Elem.(*sema.Slice)
 			return sema.MonoName(sl) + "_push(" + ptr + ", " + g.take(ex.Args[1]) + ")"
+		case "box":
+			bt, ok := g.info.ExprTypes[ex].(*sema.BoxT)
+			if !ok {
+				return "0"
+			}
+			return sema.MonoName(bt) + "_new(" + g.take(ex.Args[0]) + ")"
+		case "unbox":
+			bt, ok := g.info.ExprTypes[ex.Args[0]].(*sema.BoxT)
+			if !ok {
+				return "0"
+			}
+			return sema.MonoName(bt) + "_take(" + g.take(ex.Args[0]) + ")"
 
 		}
 	}
@@ -1979,6 +2064,8 @@ func cType(t sema.Type) string {
 		return mangle(tt.Name)
 	case *sema.Ptr:
 		return cType(tt.Elem) + "*"
+	case *sema.BoxT:
+		return cType(tt.Elem) + "*"
 	case *sema.Slice:
 		return sema.MonoName(tt)
 	case *sema.OptionT, *sema.ResultT:
@@ -1990,6 +2077,15 @@ func cType(t sema.Type) string {
 func isStringType(t sema.Type) bool {
 	b, ok := t.(*sema.Basic)
 	return ok && b.Name == "string"
+}
+
+// indirect reports whether values of t are accessed through a pointer.
+func indirect(t sema.Type) bool {
+	switch t.(type) {
+	case *sema.Ptr, *sema.BoxT:
+		return true
+	}
+	return false
 }
 
 func isIntType(t sema.Type) bool {

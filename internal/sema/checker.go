@@ -248,6 +248,24 @@ func (c *checker) resolveType(te ast.TypeExpr) Type {
 				return nil
 			}
 			return &ResultT{Ok: ok, Err: bad}
+		case "Box":
+			// A user struct may reuse the name as long as it is not generic.
+			if st, ok := c.info.Structs[t.Name]; ok && len(t.Args) == 0 {
+				return st
+			}
+			if len(t.Args) != 1 {
+				c.errf("E145", t.At, "Box requires exactly one type argument")
+				return nil
+			}
+			elem := c.resolveType(t.Args[0])
+			if elem == nil {
+				return nil
+			}
+			if containsRef(elem) {
+				c.errf("E211", t.At, "references cannot be stored in Box")
+				return nil
+			}
+			return &BoxT{Elem: elem}
 		}
 		if len(t.Args) > 0 {
 			c.errf("E147", t.At, "type %q is not generic", t.Name)
@@ -1047,6 +1065,9 @@ func (c *checker) expr(e ast.Expr) Type {
 			if p, ok := xt.(*Ptr); ok {
 				return p.Elem
 			}
+			if b, ok := xt.(*BoxT); ok {
+				return b.Elem
+			}
 			c.errf("E118", ex.At, "cannot dereference non-pointer type %s", xt.String())
 			return nil
 		}
@@ -1124,6 +1145,9 @@ func (c *checker) expr(e ast.Expr) Type {
 		base := xt
 		if p, ok := base.(*Ptr); ok {
 			base = p.Elem
+		}
+		if b, ok := base.(*BoxT); ok {
+			base = b.Elem
 		}
 		st, ok := base.(*StructT)
 		if !ok {
@@ -1236,6 +1260,9 @@ func (c *checker) expr(e ast.Expr) Type {
 		base := xt
 		if p, ok := base.(*Ptr); ok {
 			base = p.Elem
+		}
+		if b, ok := base.(*BoxT); ok {
+			base = b.Elem
 		}
 		if sl, ok := base.(*Slice); ok {
 			return sl.Elem
@@ -1388,6 +1415,39 @@ func (c *checker) checkCall(ex *ast.Call) Type {
 				c.errf("E186", ex.Args[0].Pos(), "bytes_to_string expects []int, got %s", t.String())
 			}
 			return String
+		case "box":
+			if len(ex.Args) != 1 {
+				c.errf("E189", ex.At, "box takes exactly one value")
+				return nil
+			}
+			vt := c.checkExpr(ex.Args[0])
+			if vt == nil {
+				return nil
+			}
+			if _, isVoid := vt.(*Void); isVoid {
+				c.errf("E189", ex.Args[0].Pos(), "box requires a value, got void")
+				return nil
+			}
+			if containsRef(vt) {
+				c.errf("E211", ex.Args[0].Pos(), "references cannot be stored in Box")
+				return nil
+			}
+			return &BoxT{Elem: vt}
+		case "unbox":
+			if len(ex.Args) != 1 {
+				c.errf("E189", ex.At, "unbox takes exactly one Box value")
+				return nil
+			}
+			vt := c.checkExpr(ex.Args[0])
+			if vt == nil {
+				return nil
+			}
+			bt, ok := vt.(*BoxT)
+			if !ok {
+				c.errf("E189", ex.Args[0].Pos(), "unbox requires Box<T>, got %s", vt.String())
+				return nil
+			}
+			return bt.Elem
 		case "native_c":
 			if len(ex.Args) != 5 {
 				c.errf("E187", ex.At, "native_c expects source, output path, compiler, opt flag, and arguments")
@@ -1511,7 +1571,7 @@ func (c *checker) resolveMethod(field *ast.Field) (*FuncSig, *StructT) {
 
 func isBuiltin(name string) bool {
 	switch name {
-	case "println", "print", "eprintln", "assert", "len", "read_bytes", "write_text", "bytes_to_string", "native_c":
+	case "println", "print", "eprintln", "assert", "len", "read_bytes", "write_text", "bytes_to_string", "native_c", "box", "unbox":
 		return true
 	}
 	return false

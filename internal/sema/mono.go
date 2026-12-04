@@ -26,6 +26,9 @@ func MonoTypes(info *Info) []Type {
 		case *Slice:
 			add(tt.Elem)
 			seen[MonoName(tt)] = tt
+		case *BoxT:
+			add(tt.Elem)
+			seen[MonoName(tt)] = tt
 		}
 	}
 
@@ -97,6 +100,8 @@ func MonoName(t Type) string {
 		return "Option_" + MonoName(tt.Elem)
 	case *ResultT:
 		return "Result_" + MonoName(tt.Ok) + "_" + MonoName(tt.Err)
+	case *BoxT:
+		return "Box_" + MonoName(tt.Elem)
 	}
 	return "unknown"
 }

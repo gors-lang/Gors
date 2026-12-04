@@ -14,6 +14,8 @@ func containsRef(t Type) bool {
 		return containsRef(t.Elem)
 	case *ResultT:
 		return containsRef(t.Ok) || containsRef(t.Err)
+	case *BoxT:
+		return containsRef(t.Elem)
 	}
 	return false
 }
@@ -21,7 +23,7 @@ func nestedRef(t Type) bool {
 	switch t := t.(type) {
 	case *Ptr:
 		return containsRef(t.Elem)
-	case *Slice, *OptionT, *ResultT:
+	case *Slice, *OptionT, *ResultT, *BoxT:
 		return containsRef(t)
 	}
 	return false
@@ -52,6 +54,10 @@ func (c *checker) validateTypes(prog *ast.Program) {
 			return visit(t.Elem)
 		case *ResultT:
 			return visit(t.Ok) && visit(t.Err)
+		case *BoxT:
+			// A Box is a heap cell, so a type that reaches itself through one
+			// has a finite size.
+			return true
 		}
 		return true
 	}

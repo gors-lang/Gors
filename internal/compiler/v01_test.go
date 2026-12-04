@@ -19,6 +19,8 @@ func TestV01Rejects(t *testing.T) {
 		{"non exhaustive literals", `fn main(){match 1 {1=>{} 2=>{}}}`, "E174"},
 		{"literal pattern type mismatch", `fn main(){match 1 {"one"=>{} _=>{}}}`, "E177"},
 		{"nested pattern wrong variant", `fn main(){match Some(Some(1)){Some(Ok(x))=>{} _=>{}}}`, "E171"},
+		{"move out of box", `fn main(){let b = box("x"); let s = *b; println(s)}`, "E208"},
+		{"move out of box field", `struct N { s: string } fn main(){let b = box(N { s: "x" }); let s = b.s; println(s)}`, "E208"},
 		{"match move merge", `fn take(s:string){} fn main(){let s="x";match Some(1){Some(v)=>{take(s)} None=>{}};println(s)}`, "E200"},
 		{"return local reference", `fn bad()->&int {let x=1;return &x} fn main(){}`, "E211"},
 		{"reference field", `struct Bad {r:&int} fn main(){}`, "E211"},
