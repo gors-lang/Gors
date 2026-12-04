@@ -173,6 +173,19 @@ An arm can be an expression or a block. Each arm of a match expression produces 
 
 Patterns nest, so `Some(Some(x))` destructures an `Option<Option<T>>`. A `_` pattern matches anything and discards it, while a bare binding such as `value =>` binds the whole subject. On `int`, `float`, `bool`, and `string` the subject is compared against literal patterns, and such a match needs a `_` arm to be exhaustive. A guard (`Some(x) if x > 0 =>`) refines an arm: when the guard is false the next arm is tried, and guarded arms do not count toward exhaustiveness.
 
+A match borrows its subject when the subject is a reference, so a function can inspect an `Option` or `Result` it does not own. Each binding is then a reference into the subject:
+
+```rust
+fn describe(o: &Option<string>) -> string {
+    match o {
+        Some(s) => { return "value: " + *s },
+        None => { return "empty" },
+    }
+}
+```
+
+`if let` borrows the same way, so `if let Some(s) = &opt` binds `s` as `&T`. Matching by value still consumes the subject.
+
 ```rust
 fn classify(code: int) -> string {
     return match code {

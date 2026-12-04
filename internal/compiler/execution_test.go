@@ -160,6 +160,54 @@ func TestBackendExecution(t *testing.T) {
  fn consume(ok: bool) -> string { match choose(ok) { Err(e) => { return e }, Ok(v) => { return v } } }
  fn main() { println(consume(true)); println(consume(false)) }`, "yes\nno\n", false},
 		{"match wildcard binding", `fn main() { match Some("drop") { Some(_) => {}, None => {} }; let r: Result<string,string> = Err("drop"); match r { Ok(_) => {}, Err(_) => {} } }`, "", false},
+		{"match by reference", `fn describe(o: &Option<string>) -> string {
+	match o {
+		Some(s) => { return "value: " + *s },
+		None => { return "empty" },
+	}
+}
+fn total(r: &Result<int, string>) -> int {
+	match r {
+		Ok(v) => { return *v },
+		Err(_) => { return -1 },
+	}
+}
+fn nested(o: &Option<Option<int>>) -> int {
+	match o {
+		Some(Some(v)) => { return *v },
+		Some(None) => { return -1 },
+		None => { return -2 },
+	}
+}
+fn guarded(o: &Option<int>) -> string {
+	match o {
+		Some(v) if *v > 10 => { return "big" },
+		Some(v) => { return "small" },
+		None => { return "none" },
+	}
+}
+fn main() {
+	let a: Option<string> = Some("hello");
+	println(describe(&a));
+	println(describe(&a));
+	let b: Option<string> = None;
+	println(describe(&b));
+	let ok: Result<int, string> = Ok(7);
+	println(total(&ok));
+	let bad: Result<int, string> = Err("no");
+	println(total(&bad));
+	let inner: Option<int> = Some(5);
+	let outer: Option<Option<int>> = Some(inner);
+	println(nested(&outer));
+	let blank: Option<int> = None;
+	let outer2: Option<Option<int>> = Some(blank);
+	println(nested(&outer2));
+	let big: Option<int> = Some(50);
+	println(guarded(&big));
+	let small: Option<int> = Some(3);
+	println(guarded(&small));
+	if let Some(s) = &a { println("iflet:", *s) }
+}`, "value: hello\nvalue: hello\nempty\n7\n-1\n5\n-1\nbig\nsmall\niflet: hello\n", false},
 		{"stdlib strings and math", `fn main() {
 	println(trim("  hi  "));
 	println(to_upper("abc"), to_lower("ABC"));

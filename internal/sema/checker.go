@@ -18,6 +18,7 @@ func Check(prog *ast.Program) (*Info, []*Error) {
 			MethodSel:  map[ast.Expr]bool{},
 			PatTypes:   map[ast.Pattern]Type{},
 			IfLetTypes: map[*ast.IfLetStmt]Type{},
+			IfLetByRef: map[*ast.IfLetStmt]bool{},
 			Moves:      map[ast.Expr]bool{},
 			ExprTypes:  map[ast.Expr]Type{},
 			LetTypes:   map[*ast.LetStmt]Type{},
@@ -567,6 +568,12 @@ func (c *checker) checkStmt(s ast.Stmt) {
 		if vt == nil {
 			return
 		}
+		// Matching through a reference binds references instead of values.
+		byRef := false
+		if ptr, ok := vt.(*Ptr); ok && isMatchable(ptr.Elem) {
+			byRef = true
+			vt = ptr.Elem
+		}
 		var bound Type
 		switch st.Kind {
 		case "Some":
@@ -591,7 +598,11 @@ func (c *checker) checkStmt(s ast.Stmt) {
 			c.errf("E152", st.At, "unknown pattern %q; expected Some, Ok or Err", st.Kind)
 			return
 		}
+		if byRef {
+			bound = &Ptr{Elem: bound}
+		}
 		c.info.IfLetTypes[st] = bound
+		c.info.IfLetByRef[st] = byRef
 		c.checkBlockWith(st.Then, st.Name, bound)
 		if st.Else != nil {
 			c.checkStmt(st.Else)
@@ -601,6 +612,11 @@ func (c *checker) checkStmt(s ast.Stmt) {
 		vt := c.checkExpr(st.Value)
 		if vt == nil {
 			return
+		}
+		byRef := false
+		if ptr, ok := vt.(*Ptr); ok && isMatchable(ptr.Elem) {
+			byRef = true
+			vt = ptr.Elem
 		}
 		if !isMatchable(vt) {
 			c.errf("E170", st.At, "match requires Option, Result, or primitive type, got %s", vt.String())
@@ -616,7 +632,7 @@ func (c *checker) checkStmt(s ast.Stmt) {
 				c.errf("E172", arm.At, "unreachable match arm")
 			}
 			bindings := map[string]Type{}
-			c.checkPattern(arm.Pat, vt, bindings)
+			c.checkPattern(arm.Pat, vt, byRef, bindings)
 			if arm.Guard == nil {
 				key := patternKey(arm.Pat)
 				if seen[key] {
@@ -659,6 +675,11 @@ func (c *checker) checkMatchExpr(ex *ast.MatchExpr, expected Type) Type {
 	if vt == nil {
 		return nil
 	}
+	byRef := false
+	if ptr, ok := vt.(*Ptr); ok && isMatchable(ptr.Elem) {
+		byRef = true
+		vt = ptr.Elem
+	}
 	if !isMatchable(vt) {
 		c.errf("E170", ex.At, "match requires Option, Result, or primitive type, got %s", vt.String())
 		return nil
@@ -674,7 +695,7 @@ func (c *checker) checkMatchExpr(ex *ast.MatchExpr, expected Type) Type {
 			c.errf("E172", arm.At, "unreachable match arm")
 		}
 		bindings := map[string]Type{}
-		c.checkPattern(arm.Pat, vt, bindings)
+		c.checkPattern(arm.Pat, vt, byRef, bindings)
 		if arm.Guard == nil {
 			key := patternKey(arm.Pat)
 			if seen[key] {
@@ -824,8 +845,9 @@ func patternLabel(p ast.Pattern) string {
 }
 
 // checkPattern validates p against value type t and records the types of the
-// bindings it introduces.
-func (c *checker) checkPattern(p ast.Pattern, t Type, bindings map[string]Type) {
+// bindings it introduces. When byRef is set the subject is borrowed, so a
+// binding introduces &T instead of T.
+func (c *checker) checkPattern(p ast.Pattern, t Type, byRef bool, bindings map[string]Type) {
 	switch pt := p.(type) {
 	case *ast.WildcardPat:
 		c.info.PatTypes[p] = nil
@@ -839,8 +861,12 @@ func (c *checker) checkPattern(p ast.Pattern, t Type, bindings map[string]Type) 
 			c.errf("E176", pt.At, "identifier %q is bound twice in one pattern", pt.Name)
 			return
 		}
-		bindings[pt.Name] = t
-		c.info.PatTypes[p] = t
+		bt := t
+		if byRef {
+			bt = &Ptr{Elem: t}
+		}
+		bindings[pt.Name] = bt
+		c.info.PatTypes[p] = bt
 
 	case *ast.LiteralPat:
 		c.checkLiteralPattern(pt, t)
@@ -857,7 +883,7 @@ func (c *checker) checkPattern(p ast.Pattern, t Type, bindings map[string]Type) 
 		}
 		c.info.PatTypes[p] = payload
 		if pt.Arg != nil {
-			c.checkPattern(pt.Arg, payload, bindings)
+			c.checkPattern(pt.Arg, payload, byRef, bindings)
 		}
 	}
 }

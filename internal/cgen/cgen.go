@@ -1299,19 +1299,33 @@ func (g *gen) genIfLet(st *ast.IfLetStmt) {
 		return
 	}
 	ct := cType(vt)
+	byRef := false
+	if ptr, ok := vt.(*sema.Ptr); ok {
+		byRef = true
+		vt = ptr.Elem
+		ct = cType(vt)
+	}
 	tmp := g.temp()
-	g.line("%s %s = %s;", ct, tmp, g.take(st.Value))
-	// The temporary owns the payload until it is moved into the binding.
-	g.declareOwned(tmp, vt)
+	if byRef {
+		g.line("%s* %s = %s;", ct, tmp, g.expr(st.Value))
+	} else {
+		g.line("%s %s = %s;", ct, tmp, g.take(st.Value))
+		// The temporary owns the payload until it is moved into the binding.
+		g.declareOwned(tmp, vt)
+	}
+	base := tmp
+	if byRef {
+		base = "(*" + tmp + ")"
+	}
 
-	cond, field := tmp+".some", "val"
+	cond, field := base+".some", "val"
 	switch st.Kind {
 	case "Some":
-		cond, field = tmp+".some", "val"
+		cond, field = base+".some", "val"
 	case "Ok":
-		cond, field = tmp+".ok", "val"
+		cond, field = base+".ok", "val"
 	case "Err":
-		cond, field = "!"+tmp+".ok", "err"
+		cond, field = "!"+base+".ok", "err"
 	}
 
 	bound, _ := g.info.IfLetTypes[st]
@@ -1320,10 +1334,21 @@ func (g *gen) genIfLet(st *ast.IfLetStmt) {
 	g.line("if (%s) {", cond)
 	g.ind++
 	g.pushScope()
-	g.line("%s %s = %s.%s;", cType(bound), mangle(st.Name), tmp, field)
-	g.declareOwned(mangle(st.Name), bound)
-	// The binding took the payload out of the temporary.
-	g.markMoved(tmp)
+	if st.Name == "_" {
+		if !byRef {
+			g.line("%s %s = %s.%s;", cType(bound), mangle(st.Name), base, field)
+			g.declareOwned(mangle(st.Name), bound)
+		}
+	} else if byRef {
+		g.line("%s %s = &%s.%s;", cType(bound), mangle(st.Name), base, field)
+	} else {
+		g.line("%s %s = %s.%s;", cType(bound), mangle(st.Name), base, field)
+		g.declareOwned(mangle(st.Name), bound)
+	}
+	if !byRef {
+		// The binding took the payload out of the temporary.
+		g.markMoved(tmp)
+	}
 	for _, s := range st.Then.Stmts {
 		g.genStmt(s)
 	}
@@ -1336,7 +1361,9 @@ func (g *gen) genIfLet(st *ast.IfLetStmt) {
 	g.line("} else {")
 	g.ind++
 	g.pushScope()
-	g.dropScopeIfOwned(tmp, vt)
+	if !byRef {
+		g.dropScopeIfOwned(tmp, vt)
+	}
 	if st.Else != nil {
 		switch el := st.Else.(type) {
 		case *ast.Block:
@@ -1390,16 +1417,23 @@ type patternBind struct {
 	expr string
 }
 
-// patternCond lowers p against the C expression subject of type t.
+// patternCond lowers p against the C place expression subject of type t.
 // It returns the conditions that must all hold and appends the bindings the
-// pattern introduces to binds.
-func (g *gen) patternCond(p ast.Pattern, subject string, t sema.Type, binds *[]patternBind) []string {
+// pattern introduces to binds. When byRef is set the place is borrowed, so a
+// binding introduces a pointer instead of a copy.
+func (g *gen) patternCond(p ast.Pattern, subject string, t sema.Type, byRef bool, binds *[]patternBind) []string {
 	switch pt := p.(type) {
 	case *ast.WildcardPat:
-		*binds = append(*binds, patternBind{name: "_", typ: t, expr: subject})
+		if !byRef {
+			*binds = append(*binds, patternBind{name: "_", typ: t, expr: subject})
+		}
 		return nil
 
 	case *ast.BindingPat:
+		if byRef {
+			*binds = append(*binds, patternBind{name: pt.Name, typ: &sema.Ptr{Elem: t}, expr: "&(" + subject + ")"})
+			return nil
+		}
 		*binds = append(*binds, patternBind{name: pt.Name, typ: t, expr: subject})
 		return nil
 
@@ -1428,7 +1462,7 @@ func (g *gen) patternCond(p ast.Pattern, subject string, t sema.Type, binds *[]p
 		}
 		conds := []string{cond}
 		if hasPayload && pt.Arg != nil {
-			conds = append(conds, g.patternCond(pt.Arg, subject+"."+field, payload, binds)...)
+			conds = append(conds, g.patternCond(pt.Arg, subject+"."+field, payload, byRef, binds)...)
 		}
 		return conds
 	}
@@ -1454,11 +1488,11 @@ func (g *gen) bindPattern(binds []patternBind) {
 
 // genMatchArms emits one guarded if-block per arm. done is set once an arm
 // has taken the value, so later arms are skipped.
-func (g *gen) genMatchArms(arms []*ast.MatchArm, subject string, t sema.Type, done string, snap []bool, body func(*ast.MatchArm)) {
+func (g *gen) genMatchArms(arms []*ast.MatchArm, subject string, t sema.Type, byRef bool, done string, snap []bool, body func(*ast.MatchArm)) {
 	for _, arm := range arms {
 		g.restoreOwned(snap)
 		var binds []patternBind
-		conds := g.patternCond(arm.Pat, subject, t, &binds)
+		conds := g.patternCond(arm.Pat, subject, t, byRef, &binds)
 		g.line("if (!%s) {", done)
 		g.ind++
 		if len(conds) > 0 {
@@ -1467,7 +1501,7 @@ func (g *gen) genMatchArms(arms []*ast.MatchArm, subject string, t sema.Type, do
 		}
 		g.pushScope()
 		g.bindPattern(binds)
-		if len(binds) > 0 {
+		if len(binds) > 0 && !byRef {
 			g.markMoved(subject)
 		}
 		end := ""
@@ -1477,7 +1511,7 @@ func (g *gen) genMatchArms(arms []*ast.MatchArm, subject string, t sema.Type, do
 		}
 		g.line("%s = true;", done)
 		body(arm)
-		if len(binds) == 0 {
+		if len(binds) == 0 && !byRef {
 			// The arm only inspected the value, so the subject still owns it.
 			g.dropScopeIfOwned(subject, t)
 		}
@@ -1501,19 +1535,34 @@ func (g *gen) genMatchArms(arms []*ast.MatchArm, subject string, t sema.Type, do
 
 func (g *gen) genMatch(st *ast.MatchStmt) {
 	t := g.info.ExprTypes[st.Value]
+	byRef := false
+	if ptr, ok := t.(*sema.Ptr); ok {
+		byRef = true
+		t = ptr.Elem
+	}
 	value := g.take(st.Value)
 	tmp := g.temp()
-	g.line("%s %s = %s;", cType(t), tmp, value)
-	g.declareOwned(tmp, t)
+	if byRef {
+		g.line("%s* %s = %s;", cType(t), tmp, value)
+	} else {
+		g.line("%s %s = %s;", cType(t), tmp, value)
+		g.declareOwned(tmp, t)
+	}
 	snap := g.snapshotOwned()
 	done := g.temp()
 	g.line("bool %s = false;", done)
-	g.genMatchArms(st.Arms, tmp, t, done, snap, func(arm *ast.MatchArm) {
+	place := tmp
+	if byRef {
+		place = "(*" + tmp + ")"
+	}
+	g.genMatchArms(st.Arms, place, t, byRef, done, snap, func(arm *ast.MatchArm) {
 		for _, s := range arm.Body.Stmts {
 			g.genStmt(s)
 		}
 	})
-	g.markMoved(tmp)
+	if !byRef {
+		g.markMoved(tmp)
+	}
 }
 
 
@@ -1799,13 +1848,26 @@ func (g *gen) rawExpr(e ast.Expr) string {
 		resTmp := g.temp()
 		g.line("%s %s = {0};", cType(retT), resTmp)
 		t := g.info.ExprTypes[ex.Value]
+		byRef := false
+		if ptr, ok := t.(*sema.Ptr); ok {
+			byRef = true
+			t = ptr.Elem
+		}
 		valTmp := g.temp()
-		g.line("%s %s = %s;", cType(t), valTmp, g.take(ex.Value))
-		g.declareOwned(valTmp, t)
+		if byRef {
+			g.line("%s* %s = %s;", cType(t), valTmp, g.take(ex.Value))
+		} else {
+			g.line("%s %s = %s;", cType(t), valTmp, g.take(ex.Value))
+			g.declareOwned(valTmp, t)
+		}
 		snap := g.snapshotOwned()
 		done := g.temp()
 		g.line("bool %s = false;", done)
-		g.genMatchArms(ex.Arms, valTmp, t, done, snap, func(arm *ast.MatchArm) {
+		place := valTmp
+		if byRef {
+			place = "(*" + valTmp + ")"
+		}
+		g.genMatchArms(ex.Arms, place, t, byRef, done, snap, func(arm *ast.MatchArm) {
 			if arm.Body != nil {
 				for _, s := range arm.Body.Stmts {
 					g.genStmt(s)
@@ -1819,7 +1881,9 @@ func (g *gen) rawExpr(e ast.Expr) string {
 				}
 			}
 		})
-		g.markMoved(valTmp)
+		if !byRef {
+			g.markMoved(valTmp)
+		}
 		if ownsValue(retT) {
 			g.declareOwned(resTmp, retT)
 			sc := g.scopes[len(g.scopes)-1]

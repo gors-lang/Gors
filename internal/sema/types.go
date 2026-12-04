@@ -138,6 +138,8 @@ type Info struct {
 	// PatTypes holds the type each match pattern binds, if any.
 	PatTypes   map[ast.Pattern]Type
 	IfLetTypes map[*ast.IfLetStmt]Type
+	// IfLetByRef records whether the binding is a reference into the subject.
+	IfLetByRef map[*ast.IfLetStmt]bool
 	// Moves marks expressions that transfer ownership.
 	Moves       map[ast.Expr]bool
 	ExprTypes   map[ast.Expr]Type

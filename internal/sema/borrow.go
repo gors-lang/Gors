@@ -500,7 +500,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 
 	case *ast.IfLetStmt:
 		b.at(st.Value)
-		b.checkExpr(st.Value, true)
+		b.checkMatchSubject(st.Value)
 		before, loans := b.snapshot()
 		bound := b.info.IfLetTypes[st]
 		b.checkBlockWithName(st.Then, st.Name, bound)
@@ -514,7 +514,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 
 	case *ast.MatchStmt:
 		b.at(st.Value)
-		b.checkExpr(st.Value, true)
+		b.checkMatchSubject(st.Value)
 		before, loans := b.snapshot()
 		merged := map[string]moveState{}
 		var mergedLoans []*loan
@@ -815,7 +815,7 @@ func (b *borrowChecker) checkExpr(e ast.Expr, moveCtx bool) {
 
 	case *ast.MatchExpr:
 		b.at(ex.Value)
-		b.checkExpr(ex.Value, true)
+		b.checkMatchSubject(ex.Value)
 		before, loans := b.snapshot()
 		merged := map[string]moveState{}
 		var mergedLoans []*loan
@@ -828,6 +828,17 @@ func (b *borrowChecker) checkExpr(e ast.Expr, moveCtx bool) {
 		}
 		b.restore(merged, mergedLoans)
 	}
+}
+
+// checkMatchSubject consumes the value being matched, unless it is a
+// reference: matching through a reference borrows it for the whole match.
+func (b *borrowChecker) checkMatchSubject(e ast.Expr) {
+	if _, byRef := b.typeOf(e).(*Ptr); byRef {
+		b.checkExpr(e, false)
+		b.holdReference(e, b.endOf[e])
+		return
+	}
+	b.checkExpr(e, true)
 }
 
 func (b *borrowChecker) checkCall(c *ast.Call) {

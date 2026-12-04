@@ -439,11 +439,14 @@ func terminates(s Stmt, loopControl bool) bool {
 	case *IfLetStmt:
 		return st.Else != nil && terminates(st.Then, loopControl) && terminates(st.Else, loopControl)
 	case *MatchStmt:
-		if len(st.Arms) != 2 {
+		// The checker rejects non-exhaustive matches, so a match whose every
+		// arm leaves the block leaves it on all paths. Arms may be any number
+		// since patterns cover more than two variants.
+		if len(st.Arms) == 0 {
 			return false
 		}
 		for _, a := range st.Arms {
-			if !terminates(a.Body, loopControl) {
+			if a.Body == nil || !terminates(a.Body, loopControl) {
 				return false
 			}
 		}

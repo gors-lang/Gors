@@ -454,6 +454,11 @@ func (g *gen) emitUnused() {
 	}
 	sortStrings(unused)
 	g.line("_ = %s", strings.Join(unused, "; _ = "))
+	// The names are referenced now; a second call must not repeat them, and a
+	// block that ends with a return keeps the return as its last statement.
+	for _, name := range unused {
+		scope[name] = true
+	}
 }
 
 // --- statements ---
@@ -657,26 +662,47 @@ func (g *gen) genIfLet(st *ast.IfLetStmt) {
 		return
 	}
 	gt := goType(vt)
+	byRef := false
+	if ptr, ok := vt.(*sema.Ptr); ok {
+		byRef = true
+		vt = ptr.Elem
+		gt = goType(vt)
+	}
 	tmp := g.temp()
-	g.line("var %s %s = %s", tmp, gt, g.expr(st.Value))
+	if byRef {
+		g.line("var %s *%s = %s", tmp, gt, g.expr(st.Value))
+	} else {
+		g.line("var %s %s = %s", tmp, gt, g.expr(st.Value))
+	}
+	base := tmp
+	if byRef {
+		base = "(*" + tmp + ")"
+	}
 
-	cond, field := tmp+".some", "val"
+	cond, field := base+".some", "val"
 	switch st.Kind {
 	case "Some":
-		cond, field = tmp+".some", "val"
+		cond, field = base+".some", "val"
 	case "Ok":
-		cond, field = tmp+".ok", "val"
+		cond, field = base+".ok", "val"
 	case "Err":
-		cond, field = "!"+tmp+".ok", "err"
+		cond, field = "!"+base+".ok", "err"
 	}
 
 	g.line("if %s {", cond)
 	g.ind++
 	g.push()
 	if st.Name == "_" {
-		g.line("_ = %s.%s", tmp, field)
+		if !byRef {
+			g.line("_ = %s.%s", base, field)
+		}
+	} else if byRef {
+		g.line("%s := &%s.%s", mangle(st.Name), base, field)
+		g.declare(mangle(st.Name))
+		g.line("_ = %s", mangle(st.Name))
+		g.use(mangle(st.Name))
 	} else {
-		g.line("%s := %s.%s", mangle(st.Name), tmp, field)
+		g.line("%s := %s.%s", mangle(st.Name), base, field)
 		g.declare(mangle(st.Name))
 		g.line("_ = %s", mangle(st.Name))
 		g.use(mangle(st.Name))
@@ -736,9 +762,22 @@ func (g *gen) rawExpr(e ast.Expr) string {
 		tmp := g.temp()
 		g.line("var %s %s", tmp, goType(retT))
 		t := g.info.ExprTypes[ex.Value]
+		byRef := false
+		if ptr, ok := t.(*sema.Ptr); ok {
+			byRef = true
+			t = ptr.Elem
+		}
 		valTmp := g.temp()
-		g.line("var %s %s = %s", valTmp, goType(t), g.expr(ex.Value))
-		g.genArmChain(ex.Arms, 0, valTmp, t, func(arm *ast.MatchArm) {
+		if byRef {
+			g.line("var %s *%s = %s", valTmp, goType(t), g.expr(ex.Value))
+		} else {
+			g.line("var %s %s = %s", valTmp, goType(t), g.expr(ex.Value))
+		}
+		place := valTmp
+		if byRef {
+			place = "(*" + valTmp + ")"
+		}
+		g.genArmChain(ex.Arms, 0, place, t, byRef, func(arm *ast.MatchArm) {
 			g.genMatchArmValue(arm, tmp)
 		})
 		return tmp
@@ -1059,14 +1098,21 @@ type goBind struct {
 	expr string
 }
 
-// patternCond lowers p against the Go expression subject of type t.
-func (g *gen) patternCond(p ast.Pattern, subject string, t sema.Type, binds *[]goBind) []string {
+// patternCond lowers p against the Go place expression subject of type t.
+// When byRef is set the place is borrowed, so a binding introduces a pointer.
+func (g *gen) patternCond(p ast.Pattern, subject string, t sema.Type, byRef bool, binds *[]goBind) []string {
 	switch pt := p.(type) {
 	case *ast.WildcardPat:
-		*binds = append(*binds, goBind{name: "_", typ: t, expr: subject})
+		if !byRef {
+			*binds = append(*binds, goBind{name: "_", typ: t, expr: subject})
+		}
 		return nil
 
 	case *ast.BindingPat:
+		if byRef {
+			*binds = append(*binds, goBind{name: pt.Name, typ: &sema.Ptr{Elem: t}, expr: "&(" + subject + ")"})
+			return nil
+		}
 		*binds = append(*binds, goBind{name: pt.Name, typ: t, expr: subject})
 		return nil
 
@@ -1095,7 +1141,7 @@ func (g *gen) patternCond(p ast.Pattern, subject string, t sema.Type, binds *[]g
 		}
 		conds := []string{cond}
 		if hasPayload && pt.Arg != nil {
-			conds = append(conds, g.patternCond(pt.Arg, subject+"."+field, payload, binds)...)
+			conds = append(conds, g.patternCond(pt.Arg, subject+"."+field, payload, byRef, binds)...)
 		}
 		return conds
 	}
@@ -1119,10 +1165,10 @@ func (g *gen) bindPattern(binds []goBind) {
 // unconditional else, so a match whose arms all return is itself a terminating
 // statement for the Go compiler. A guarded arm nests the remaining chain in
 // its else branch, which is what lets a failed guard fall through.
-func (g *gen) genArmChain(arms []*ast.MatchArm, idx int, subject string, t sema.Type, emit func(*ast.MatchArm)) {
+func (g *gen) genArmChain(arms []*ast.MatchArm, idx int, subject string, t sema.Type, byRef bool, emit func(*ast.MatchArm)) {
 	arm := arms[idx]
 	var binds []goBind
-	conds := g.patternCond(arm.Pat, subject, t, &binds)
+	conds := g.patternCond(arm.Pat, subject, t, byRef, &binds)
 	if idx == len(arms)-1 || len(conds) == 0 {
 		g.push()
 		g.bindPattern(binds)
@@ -1139,16 +1185,23 @@ func (g *gen) genArmChain(arms []*ast.MatchArm, idx int, subject string, t sema.
 		g.line("if %s {", g.expr(arm.Guard))
 		g.ind++
 		g.push()
+		if arm.Body != nil && ast.Terminates(arm.Body) {
+			// Keep the return as the last statement of the block.
+			g.emitUnused()
+		}
 		emit(arm)
 		g.emitUnused()
 		g.pop()
 		g.ind--
 		g.line("} else {")
 		g.ind++
-		g.genArmChain(arms, idx+1, subject, t, emit)
+		g.genArmChain(arms, idx+1, subject, t, byRef, emit)
 		g.ind--
 		g.line("}")
 	} else {
+		if arm.Body != nil && ast.Terminates(arm.Body) {
+			g.emitUnused()
+		}
 		emit(arm)
 	}
 	g.emitUnused()
@@ -1156,16 +1209,29 @@ func (g *gen) genArmChain(arms []*ast.MatchArm, idx int, subject string, t sema.
 	g.ind--
 	g.line("} else {")
 	g.ind++
-	g.genArmChain(arms, idx+1, subject, t, emit)
+	g.genArmChain(arms, idx+1, subject, t, byRef, emit)
 	g.ind--
 	g.line("}")
 }
 
 func (g *gen) genMatch(st *ast.MatchStmt) {
 	t := g.info.ExprTypes[st.Value]
+	byRef := false
+	if ptr, ok := t.(*sema.Ptr); ok {
+		byRef = true
+		t = ptr.Elem
+	}
 	tmp := g.temp()
-	g.line("var %s %s = %s", tmp, goType(t), g.expr(st.Value))
-	g.genArmChain(st.Arms, 0, tmp, t, func(arm *ast.MatchArm) {
+	if byRef {
+		g.line("var %s *%s = %s", tmp, goType(t), g.expr(st.Value))
+	} else {
+		g.line("var %s %s = %s", tmp, goType(t), g.expr(st.Value))
+	}
+	place := tmp
+	if byRef {
+		place = "(*" + tmp + ")"
+	}
+	g.genArmChain(st.Arms, 0, place, t, byRef, func(arm *ast.MatchArm) {
 		for _, s := range arm.Body.Stmts {
 			g.genStmt(s)
 		}

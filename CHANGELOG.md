@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `match` and `if let` borrow their subject when it is a reference, so a
+  function can inspect an `Option` or `Result` it does not own. Bindings become
+  references into the subject (`match o { Some(s) => *s }` with `o: &Option<string>`).
+- A `match` statement whose arms all leave the block now counts as leaving the
+  block, regardless of how many arms it has. Three-arm matches used to report
+  `E118: not all paths return a value`.
+
 ## 1.0.0-alpha.5
 
 - The bootstrap compiler accepts returned references with lifetime elision and

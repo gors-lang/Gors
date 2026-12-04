@@ -236,6 +236,23 @@ fn main() {
 условие ложно, проверяется следующая ветка, а ветки с guard не считаются
 покрытием.
 
+Если вход `match` — ссылка, она заимствуется, а не потребляется: функция может
+посмотреть на `Option` или `Result`, которым не владеет. Каждая привязка тогда
+становится ссылкой внутрь входа:
+
+```rust
+fn describe(o: &Option<string>) -> string {
+    match o {
+        Some(s) => { return "value: " + *s },
+        None => { return "empty" },
+    }
+}
+```
+
+`if let` заимствует так же: `if let Some(s) = &opt` связывает `s` как `&T`.
+Match по значению по-прежнему потребляет вход.
+
+
 ```rust
 fn classify(code: int) -> string {
     return match code {
