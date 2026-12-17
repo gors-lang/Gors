@@ -1,6 +1,6 @@
 # GoRs v0.1 language reference
 
-This reference describes the experimental v0.1 language used by the **1.0.0-alpha.5** CLI. The main compiler is written in Go. Its C23 and Go backends share the same type and ownership checks.
+This reference describes the experimental v0.1 language used by the **1.0.0-beta.1** CLI. The main compiler is written in Go. Its C23 and Go backends share the same type and ownership checks.
 
 [Русская версия](language-v0.1.ru.md)
 
@@ -200,7 +200,7 @@ fn classify(code: int) -> string {
 
 ## Ownership and references
 
-`int`, `float`, and `bool` are copied. Strings, slices, structs, and variants move when assigned to a binding, passed by value, or returned. A moved place cannot be read. When a field or slice element moves out, the checker conservatively treats its containing value as moved.
+`int`, `float`, and `bool` are copied. Strings, slices, structs, and variants move when assigned to a binding, passed by value, or returned. A moved place cannot be read. When a field moves out, only that field is moved: sibling fields remain usable, while reading, moving, or passing the partially moved value as a whole is an error. Moving a slice element moves its containing slice.
 
 Bindings are immutable unless declared with `mut`. A value can have multiple shared borrows or one exclusive borrow. Copying a shared reference creates an alias and extends the borrow until the last use of any alias. Passing `&mut` to a reference parameter temporarily reborrows it. `&mut` references cannot be copied. Conflicting references in one call's arguments are errors.
 
@@ -213,7 +213,7 @@ References may be locals or parameters, and functions and methods may return the
 
 References cannot be stored in struct fields, slices, `Option`, or `Result`. Moving an owning field through a reference is an error.
 
-Local shadowing is prohibited. A repeating loop cannot move an owning value declared outside that loop. Create the value inside each iteration or pass it by reference. Borrows used again in the loop remain active across its back edge. A `for` loop holds a shared borrow of the slice for the duration of iteration. The checker merges ownership states from branches of `if`, `if let`, and `match` that can reach the next statement. A loop may run zero times, so assigning inside it alone does not reinitialize a moved value for use after the loop.
+Local shadowing is prohibited. A repeating loop cannot move an owning value declared outside that loop unless the variable is reassigned on every path before the iteration ends, which is what makes walking a `Box` chain in a `while` loop possible. A `break` before the reassignment is allowed, because the iteration ends; a `continue` before it is not. A move inside a nested loop is pending for both loops, so breaking out of the inner loop still requires reassignment before the outer iteration ends. Borrows used again in the loop remain active across its back edge. A `for` loop holds a shared borrow of the slice for the duration of iteration. The checker merges ownership states from branches of `if`, `if let`, and `match` that can reach the next statement. A loop may run zero times, so assigning inside it alone does not reinitialize a moved value for use after the loop.
 
 The C backend drops owning values on normal scope exit, return, and error propagation through `?`. It drops temporaries after an expression and drops the old value of a binding after evaluating its replacement. After a partial move, it drops the remaining fields.
 

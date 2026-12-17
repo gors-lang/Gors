@@ -159,6 +159,7 @@ fn type_name(program: &sema::Checked, typ: int, token: int) -> Result<string, im
         if sema::is_mut_reference(typ) { return Ok(base + " *") }
         return Ok("const " + base + " *")
     }
+    if sema::is_box(typ) { return Ok("boot_box_" + decimal(sema::box_payload(typ))) }
     if sema::is_struct_slice(typ) { return Ok("boot_struct_slice_" + decimal(sema::slice_element(typ) - 10000)) }
     if sema::is_struct(typ) { return Ok("boot_struct_" + decimal(typ - 10000)) }
     if sema::is_option(typ) { return Ok("boot_option") }
@@ -179,6 +180,14 @@ fn emit_structs(out: &mut Output, program: &sema::Checked) -> Result<bool, impor
         let slice = "boot_struct_slice_" + decimal(index)
         out.line("typedef struct " + tag + " " + tag + ";")
         out.line("typedef struct { " + tag + " *data; int64_t len, cap; } " + slice + ";")
+    }
+    out.line("typedef int64_t *boot_box_1;")
+    out.line("typedef double *boot_box_2;")
+    out.line("typedef bool *boot_box_3;")
+    out.line("typedef boot_str *boot_box_4;")
+    for index in program.struct_order {
+        let tag = "boot_struct_" + decimal(index)
+        out.line("typedef " + tag + " *boot_box_" + decimal(10000 + index) + ";")
     }
     for index in program.struct_order {
         let header = &program.headers[index]
@@ -314,6 +323,14 @@ fn emit_call(out: &mut Output, program: &sema::Checked, id: int) -> Result<strin
         let argv = emit_typed_expr(out, program, node.children[5], "boot_strings")?
         return Ok(out.save("boot_native_c(" + source + ", " + output + ", " + cc + ", " + opt + ", " + argv + ")"))
     }
+    if program.word(tok.start, tok.end, [98, 111, 120]) { // box
+        let value = emit_expr(out, program, node.children[1])?
+        return Ok(out.save("BOOT_NEW_BOX(" + value + ")"))
+    }
+    if program.word(tok.start, tok.end, [117, 110, 98, 111, 120]) { // unbox
+        let cell = emit_expr(out, program, node.children[1])?
+        return Ok(out.save("*(" + cell + ")"))
+    }
     if program.word(tok.start, tok.end, [112, 117, 115, 104]) { // push
         let slice = emit_expr(out, program, node.children[1])?
         let value = emit_expr(out, program, node.children[2])?
@@ -343,9 +360,124 @@ fn emit_call(out: &mut Output, program: &sema::Checked, id: int) -> Result<strin
         return Ok("")
     }
 
+    // A user declaration wins over a standard-library builtin of the same name.
     let function_index = program.function(callee.first, callee.next)?
-    if function_index < 0 { return Err(program.issue(callee.first, "call is outside the C emitter subset")) }
-    return emit_user_call(out, program, id, function_index, "")
+    if function_index >= 0 { return emit_user_call(out, program, id, function_index, "") }
+    if program.word(tok.start, tok.end, [116, 114, 105, 109]) { // trim
+        let s = emit_read(out, program, node.children[1])?
+        return Ok(out.save("boot_trim(" + s + ")"))
+    }
+    if program.word(tok.start, tok.end, [99, 111, 110, 116, 97, 105, 110, 115]) { // contains
+        let s = emit_read(out, program, node.children[1])?
+        let sub = emit_read(out, program, node.children[2])?
+        return Ok(out.save("boot_contains(" + s + ", " + sub + ")"))
+    }
+    if program.word(tok.start, tok.end, [115, 116, 97, 114, 116, 115, 95, 119, 105, 116, 104]) { // starts_with
+        let s = emit_read(out, program, node.children[1])?
+        let prefix = emit_read(out, program, node.children[2])?
+        return Ok(out.save("boot_starts_with(" + s + ", " + prefix + ")"))
+    }
+    if program.word(tok.start, tok.end, [101, 110, 100, 115, 95, 119, 105, 116, 104]) { // ends_with
+        let s = emit_read(out, program, node.children[1])?
+        let suffix = emit_read(out, program, node.children[2])?
+        return Ok(out.save("boot_ends_with(" + s + ", " + suffix + ")"))
+    }
+    if program.word(tok.start, tok.end, [116, 111, 95, 117, 112, 112, 101, 114]) { // to_upper
+        let s = emit_read(out, program, node.children[1])?
+        return Ok(out.save("boot_upper(" + s + ")"))
+    }
+    if program.word(tok.start, tok.end, [116, 111, 95, 108, 111, 119, 101, 114]) { // to_lower
+        let s = emit_read(out, program, node.children[1])?
+        return Ok(out.save("boot_lower(" + s + ")"))
+    }
+    if program.word(tok.start, tok.end, [114, 101, 112, 108, 97, 99, 101]) { // replace
+        let s = emit_read(out, program, node.children[1])?
+        let from = emit_read(out, program, node.children[2])?
+        let to = emit_read(out, program, node.children[3])?
+        return Ok(out.save("boot_replace(" + s + ", " + from + ", " + to + ")"))
+    }
+    if program.word(tok.start, tok.end, [115, 112, 108, 105, 116]) { // split
+        let s = emit_read(out, program, node.children[1])?
+        let sep = emit_read(out, program, node.children[2])?
+        return Ok(out.save("boot_split(" + s + ", " + sep + ")"))
+    }
+    if program.word(tok.start, tok.end, [106, 111, 105, 110]) { // join
+        let parts = emit_read(out, program, node.children[1])?
+        let sep = emit_read(out, program, node.children[2])?
+        return Ok(out.save("boot_join(" + parts + ", " + sep + ")"))
+    }
+    if program.word(tok.start, tok.end, [112, 97, 114, 115, 101, 95, 105, 110, 116]) { // parse_int
+        let s = emit_read(out, program, node.children[1])?
+        return Ok(out.save("boot_parse_int(" + s + ")"))
+    }
+    if program.word(tok.start, tok.end, [105, 110, 116, 95, 116, 111, 95, 115, 116, 114, 105, 110, 103]) { // int_to_string
+        let value = emit_expr(out, program, node.children[1])?
+        return Ok(out.save("boot_int_to_string(" + value + ")"))
+    }
+    if program.word(tok.start, tok.end, [97, 98, 115]) { // abs
+        let value = emit_expr(out, program, node.children[1])?
+        return Ok(out.save("boot_abs(" + value + ")"))
+    }
+    if program.word(tok.start, tok.end, [109, 105, 110]) { // min
+        let a = emit_expr(out, program, node.children[1])?
+        let b = emit_expr(out, program, node.children[2])?
+        return Ok(out.save("boot_min(" + a + ", " + b + ")"))
+    }
+    if program.word(tok.start, tok.end, [109, 97, 120]) { // max
+        let a = emit_expr(out, program, node.children[1])?
+        let b = emit_expr(out, program, node.children[2])?
+        return Ok(out.save("boot_max(" + a + ", " + b + ")"))
+    }
+    if program.word(tok.start, tok.end, [115, 113, 114, 116]) { // sqrt
+        let value = emit_expr(out, program, node.children[1])?
+        return Ok(out.save("boot_sqrt(" + value + ")"))
+    }
+    if program.word(tok.start, tok.end, [102, 108, 111, 111, 114]) { // floor
+        let value = emit_expr(out, program, node.children[1])?
+        return Ok(out.save("boot_floor(" + value + ")"))
+    }
+    if program.word(tok.start, tok.end, [99, 101, 105, 108]) { // ceil
+        let value = emit_expr(out, program, node.children[1])?
+        return Ok(out.save("boot_ceil(" + value + ")"))
+    }
+    if program.word(tok.start, tok.end, [112, 111, 119]) { // pow
+        let a = emit_expr(out, program, node.children[1])?
+        let b = emit_expr(out, program, node.children[2])?
+        return Ok(out.save("boot_pow(" + a + ", " + b + ")"))
+    }
+    if program.word(tok.start, tok.end, [102, 105, 108, 101, 95, 101, 120, 105, 115, 116, 115]) { // file_exists
+        let path = emit_read(out, program, node.children[1])?
+        return Ok(out.save("boot_file_exists(" + path + ")"))
+    }
+    if program.word(tok.start, tok.end, [114, 101, 97, 100, 95, 116, 101, 120, 116]) { // read_text
+        let path = emit_read(out, program, node.children[1])?
+        return Ok(out.save("boot_read_text(" + path + ")"))
+    }
+    if program.word(tok.start, tok.end, [114, 101, 109, 111, 118, 101, 95, 102, 105, 108, 101]) { // remove_file
+        let path = emit_read(out, program, node.children[1])?
+        return Ok(out.save("boot_remove_file(" + path + ")"))
+    }
+    if program.word(tok.start, tok.end, [101, 110, 118, 95, 118, 97, 114]) { // env_var
+        let name = emit_read(out, program, node.children[1])?
+        return Ok(out.save("boot_env_var(" + name + ")"))
+    }
+    if program.word(tok.start, tok.end, [101, 120, 105, 116]) { // exit
+        let code = emit_expr(out, program, node.children[1])?
+        out.line("boot_exit(" + code + ");")
+        return Ok("")
+    }
+    if program.word(tok.start, tok.end, [115, 111, 114, 116, 95, 105, 110, 116, 115]) { // sort_ints
+        let slice = emit_expr(out, program, node.children[1])?
+        out.line("boot_sort_ints(" + slice + ");")
+        return Ok("")
+    }
+    if program.word(tok.start, tok.end, [115, 111, 114, 116, 95, 115, 116, 114, 105, 110, 103, 115]) { // sort_strings
+        let slice = emit_expr(out, program, node.children[1])?
+        out.line("boot_sort_strings(" + slice + ");")
+        return Ok("")
+    }
+
+    return Err(program.issue(callee.first, "call is outside the C emitter subset"))
 }
 
 fn emit_receiver(out: &mut Output, program: &sema::Checked, id: int, actual: int, expected: int) -> Result<string, imports::ParseError> {
@@ -486,7 +618,8 @@ fn field_name(program: &sema::Checked, id: int) -> string {
 
 fn member_access(program: &sema::Checked, base_id: int, field_id: int, base: string) -> string {
     let member = field_name(program, field_id)
-    if sema::is_reference(program.expr_types[base_id]) { return "(" + base + ")->" + member }
+    let base_type = program.expr_types[base_id]
+    if sema::is_reference(base_type) || sema::is_box(base_type) { return "(" + base + ")->" + member }
     return "(" + base + ")." + member
 }
 
@@ -679,6 +812,43 @@ fn emit_match(out: &mut Output, program: &sema::Checked, id: int) -> Result<stri
     return Ok(target)
 }
 
+fn emit_if_let(out: &mut Output, program: &sema::Checked, id: int) -> Result<bool, imports::ParseError> {
+    let node = &program.tree.nodes[id]
+    let pattern = &program.tree.nodes[node.children[0]]
+    let value_id = node.children[1]
+    let value = emit_expr(out, program, value_id)?
+    let subject = out.save(value)
+    let subject_type = program.expr_types[value_id]
+    let variant = program.variant(pattern.children[0])
+    let mut tag = ".ok"
+    if sema::is_option(subject_type) { tag = ".some" }
+    let mut positive = variant == 1 || variant == 3
+    if positive { out.line("if (" + subject + tag + ") {") }
+    else { out.line("if (!" + subject + tag + ") {") }
+    out.depth = out.depth + 1
+    if pattern.children[1] >= 0 {
+        let mut payload_type = sema::option_payload(subject_type)
+        let mut field = ".val"
+        if sema::is_result(subject_type) {
+            payload_type = sema::result_variant_type(subject_type, variant)
+            if variant == 2 { field = ".err" }
+        }
+        let name = type_name(program, payload_type, pattern.first)?
+        emit_loop_binding(out, program, pattern.children[1], "*(" + name + " *)" + subject + field)
+    }
+    let emitted = emit_contents(out, program, node.children[2])?
+    out.depth = out.depth - 1
+    out.line("}")
+    if node.children[3] >= 0 {
+        out.line("else {")
+        out.depth = out.depth + 1
+        let otherwise = emit_stmt(out, program, node.children[3])?
+        out.depth = out.depth - 1
+        out.line("}")
+    }
+    return Ok(true)
+}
+
 fn emit_stmt(out: &mut Output, program: &sema::Checked, id: int) -> Result<bool, imports::ParseError> {
     let node = &program.tree.nodes[id]
     if node.kind == "assign" { return emit_assignment(out, program, id) }
@@ -719,6 +889,7 @@ fn emit_stmt(out: &mut Output, program: &sema::Checked, id: int) -> Result<bool,
         out.line("{")
         return emit_body(out, program, id)
     }
+    if node.kind == "if_let" { return emit_if_let(out, program, id) }
     if node.kind == "if" {
         let cond = emit_expr(out, program, node.children[1])?
         out.line("if (" + cond + ") {")
@@ -755,6 +926,7 @@ pub fn emit(program: &sema::Checked) -> Result<[]string, imports::ParseError> {
     for line in runtime::files() { out.line(*line + "") }
     for line in native::lines() { out.line(*line + "") }
     for line in runtime::native_adapter() { out.line(*line + "") }
+    for line in runtime::stdlib() { out.line(*line + "") }
     let structs = emit_structs(&mut out, program)?
     out.line("")
     for i, declaration in program.headers {

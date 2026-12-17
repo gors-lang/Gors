@@ -16,11 +16,26 @@ struct Local {
     moved: bool,
     owner: int,
     last_use: int,
+    depth: int,
+    // moved_fields holds field-name tokens moved out of a partially moved
+    // struct, keyed by the identifier token of the field.
+    moved_fields: []int,
 }
 
 struct Loan {
     owner: int,
     mutable: bool,
+}
+
+// MoveState snapshots ownership state across branches: which locals are moved
+// and which outer locals were moved inside a loop without reassignment yet.
+// Pending moves are stored as parallel slices of local index and loop depth.
+struct MoveState {
+    moved: []bool,
+    pending_locals: []int,
+    pending_depths: []int,
+    field_locals: []int,
+    field_tokens: []int,
 }
 
 struct Scope {
@@ -33,8 +48,9 @@ struct Scope {
     loans: []Loan,
     loan_count: int,
     block_end: int,
-    loop_locals: int,
     elided_local: int,
+    pending_locals: []int,
+    pending_depths: []int,
 }
 
 pub struct Checked {
@@ -46,7 +62,7 @@ pub struct Checked {
 }
 
 pub fn is_struct(typ: int) -> bool { return typ >= 10000 && typ < 10000000 }
-pub fn is_struct_slice(typ: int) -> bool { return typ >= 10000000 && typ < 20000000 }
+pub fn is_struct_slice(typ: int) -> bool { return typ >= 10000000 && typ < 11000000 }
 fn is_slice(typ: int) -> bool { return (typ >= 10 && typ < 32) || is_struct_slice(typ) }
 fn slice_type(elem: int) -> int {
     if is_struct(elem) { return 10000000 + elem - 10000 }
@@ -61,8 +77,16 @@ pub fn is_result(typ: int) -> bool { return typ >= 100000000 }
 pub fn is_option(typ: int) -> bool { return typ > 20000000 && typ < 40000000 }
 pub fn option_type(payload: int) -> int { return 20000000 + payload }
 pub fn option_payload(typ: int) -> int { return typ - 20000000 }
+// Box codes sit between struct slices and Option payloads so they still fit
+// inside Result packing: 11000000 + payload for a scalar or struct payload.
+pub fn is_box(typ: int) -> bool { return typ >= 11000000 && typ < 20000000 }
+pub fn box_type(payload: int) -> int { return 11000000 + payload }
+pub fn box_payload(typ: int) -> int { return typ - 11000000 }
+fn is_box_payload(typ: int) -> bool {
+    return (typ >= 1 && typ <= 4) || is_struct(typ) || (typ >= 11 && typ <= 14)
+}
 fn is_payload(typ: int) -> bool {
-    return (typ >= 1 && typ <= 4) || is_struct(typ) || is_slice(typ)
+    return (typ >= 1 && typ <= 4) || is_struct(typ) || is_slice(typ) || is_box(typ)
 }
 
 pub fn is_reference(typ: int) -> bool { return typ <= -100002 }
@@ -155,6 +179,16 @@ pub fn (c: &Checked) type_at(start: int) -> Result<int, imports::ParseError> {
         }
         return Ok(result_type(success, failure))
     }
+    if c.word(tok.start, tok.end, [66, 111, 120]) { // Box
+        if layers != 0 || !decl::at(&c.graph.input, i + 1, "<") {
+            return Err(c.issue(start, "expected Box<T>"))
+        }
+        let payload = c.type_at(i + 2)?
+        let close = decl::parse_type(&c.graph.input, i + 2)?
+        let after = decl::expect(&c.graph.input, close, ">")?
+        if !is_box_payload(payload) { return Err(c.issue(start, "Box payload must be a scalar, struct, or slice")) }
+        return Ok(box_type(payload))
+    }
     if c.word(tok.start, tok.end, [79, 112, 116, 105, 111, 110]) { // Option
         if layers != 0 || !decl::at(&c.graph.input, i + 1, "<") {
             return Err(c.issue(start, "expected Option<T>"))
@@ -192,11 +226,16 @@ fn (c: &Checked) local(scope: &Scope, start: int, end: int) -> int {
 fn (c: &Checked) define(scope: &mut Scope, start: int, end: int, typ: int, mutable: bool, token: int) -> Result<bool, imports::ParseError> {
     if c.word(start, end, [95]) { return Ok(true) } // _
     if c.local(&*scope, start, end) >= 0 { return Err(c.issue(token, "name already declared in this scope")) }
-    let binding = Local { start: start, end: end, typ: typ, mutable: mutable, moved: false, owner: -1, last_use: -1 }
+    let binding = Local {
+        start: start, end: end, typ: typ, mutable: mutable, moved: false,
+        owner: -1, last_use: -1, depth: scope.loop_depth, moved_fields: [],
+    }
     if scope.visible == len(scope.locals) {
         push(&mut scope.locals, binding)
     } else {
-        scope.locals[scope.visible] = binding
+        let slot = scope.visible
+        scope.forget_pending(slot)
+        scope.locals[slot] = binding
     }
     scope.visible = scope.visible + 1
     return Ok(true)
@@ -256,6 +295,7 @@ fn (c: &Checked) field(typ: int, id: int) -> Result<int, imports::ParseError> {
 
 fn (c: &Checked) field_type(typ: int, id: int) -> Result<int, imports::ParseError> {
     let base = dereference(typ)
+    if is_box(base) { return c.field_type(box_payload(base), id) }
     let index = c.field(base, id)?
     return c.type_at(c.headers[base - 10000].bindings[index].type_token)
 }
@@ -338,6 +378,39 @@ pub fn (c: &Checked) variant(name: int) -> int {
     return 0
 }
 
+fn (c: &Checked) arg_string(scope: &mut Scope, id: int, name: string) -> Result<bool, imports::ParseError> {
+    let typ = c.read_arg(scope, id, 4)?
+    if typ != 4 { return Err(c.issue(c.tree.nodes[id].first, name + " expects a string argument")) }
+    return Ok(true)
+}
+
+fn (c: &Checked) arg_int(scope: &mut Scope, id: int, name: string) -> Result<bool, imports::ParseError> {
+    let typ = c.read_arg(scope, id, 1)?
+    if typ != 1 { return Err(c.issue(c.tree.nodes[id].first, name + " expects an int argument")) }
+    return Ok(true)
+}
+
+fn (c: &Checked) arg_float(scope: &mut Scope, id: int, name: string) -> Result<bool, imports::ParseError> {
+    let typ = c.read_arg(scope, id, 2)?
+    if typ != 2 { return Err(c.issue(c.tree.nodes[id].first, name + " expects a float argument")) }
+    return Ok(true)
+}
+
+fn (c: &Checked) sort_call(scope: &mut Scope, id: int, name: string) -> Result<int, imports::ParseError> {
+    let node = &c.tree.nodes[id]
+    if len(node.children) != 2 { return Err(c.issue(node.first, name + " expects one argument")) }
+    let target = node.children[1]
+    let borrow = c.expr(scope, target, -1)?
+    let typ = dereference(borrow)
+    let mut want = 11
+    if name == "sort_strings" { want = 14 }
+    if !is_mut_reference(borrow) || typ != want {
+        return Err(c.issue(c.tree.nodes[target].first, name + " expects &mut slice"))
+    }
+    let held = c.hold(scope, target, true)?
+    return Ok(0)
+}
+
 fn (c: &Checked) call(scope: &mut Scope, id: int, expected: int) -> Result<int, imports::ParseError> {
     let node = &c.tree.nodes[id]
     let callee = &c.tree.nodes[node.children[0]]
@@ -392,6 +465,18 @@ fn (c: &Checked) call(scope: &mut Scope, id: int, expected: int) -> Result<int, 
         if actual != want { return Err(c.issue(c.tree.nodes[node.children[1]].first, "Result payload type mismatch")) }
         return Ok(expected)
     }
+    if c.word(tok.start, tok.end, [98, 111, 120]) { // box
+        if argc != 1 { return Err(c.issue(callee.first, "box expects one argument")) }
+        let actual = c.consume(scope, node.children[1], -1)?
+        if !is_box_payload(actual) { return Err(c.issue(callee.first, "Box payload must be a scalar, struct, or slice")) }
+        return Ok(box_type(actual))
+    }
+    if c.word(tok.start, tok.end, [117, 110, 98, 111, 120]) { // unbox
+        if argc != 1 { return Err(c.issue(callee.first, "unbox expects one argument")) }
+        let actual = c.consume(scope, node.children[1], -1)?
+        if !is_box(actual) { return Err(c.issue(c.tree.nodes[node.children[1]].first, "unbox requires Box<T>")) }
+        return Ok(box_payload(actual))
+    }
     if c.word(tok.start, tok.end, [114, 101, 97, 100, 95, 98, 121, 116, 101, 115]) { // read_bytes
         if argc != 1 { return Err(c.issue(callee.first, "read_bytes expects one argument")) }
         let path_type = c.expr(scope, node.children[1], 4)?
@@ -443,9 +528,143 @@ fn (c: &Checked) call(scope: &mut Scope, id: int, expected: int) -> Result<int, 
         return Ok(0)
     }
     let index = c.function(callee.first, callee.next)?
-    if index < 0 { return Err(c.issue(callee.first, "unknown function")) }
-    if c.is_entry(index) { return Err(c.issue(callee.first, "main cannot be called")) }
-    return c.call_arguments(scope, id, index)
+    if index >= 0 {
+        if c.is_entry(index) { return Err(c.issue(callee.first, "main cannot be called")) }
+        return c.call_arguments(scope, id, index)
+    }
+    if c.word(tok.start, tok.end, [116, 114, 105, 109]) { // trim
+        if argc != 1 { return Err(c.issue(callee.first, "trim expects one argument")) }
+        let ok = c.arg_string(scope, node.children[1], "trim")?
+        return Ok(4)
+    }
+    if c.word(tok.start, tok.end, [99, 111, 110, 116, 97, 105, 110, 115]) { // contains
+        if argc != 2 { return Err(c.issue(callee.first, "contains expects two arguments")) }
+        let ok = c.arg_string(scope, node.children[1], "contains")?
+        let ok2 = c.arg_string(scope, node.children[2], "contains")?
+        return Ok(3)
+    }
+    if c.word(tok.start, tok.end, [115, 116, 97, 114, 116, 115, 95, 119, 105, 116, 104]) { // starts_with
+        if argc != 2 { return Err(c.issue(callee.first, "starts_with expects two arguments")) }
+        let ok = c.arg_string(scope, node.children[1], "starts_with")?
+        let ok2 = c.arg_string(scope, node.children[2], "starts_with")?
+        return Ok(3)
+    }
+    if c.word(tok.start, tok.end, [101, 110, 100, 115, 95, 119, 105, 116, 104]) { // ends_with
+        if argc != 2 { return Err(c.issue(callee.first, "ends_with expects two arguments")) }
+        let ok = c.arg_string(scope, node.children[1], "ends_with")?
+        let ok2 = c.arg_string(scope, node.children[2], "ends_with")?
+        return Ok(3)
+    }
+    if c.word(tok.start, tok.end, [116, 111, 95, 117, 112, 112, 101, 114]) { // to_upper
+        if argc != 1 { return Err(c.issue(callee.first, "to_upper expects one argument")) }
+        let ok = c.arg_string(scope, node.children[1], "to_upper")?
+        return Ok(4)
+    }
+    if c.word(tok.start, tok.end, [116, 111, 95, 108, 111, 119, 101, 114]) { // to_lower
+        if argc != 1 { return Err(c.issue(callee.first, "to_lower expects one argument")) }
+        let ok = c.arg_string(scope, node.children[1], "to_lower")?
+        return Ok(4)
+    }
+    if c.word(tok.start, tok.end, [114, 101, 112, 108, 97, 99, 101]) { // replace
+        if argc != 3 { return Err(c.issue(callee.first, "replace expects three arguments")) }
+        let ok = c.arg_string(scope, node.children[1], "replace")?
+        let ok2 = c.arg_string(scope, node.children[2], "replace")?
+        let ok3 = c.arg_string(scope, node.children[3], "replace")?
+        return Ok(4)
+    }
+    if c.word(tok.start, tok.end, [115, 112, 108, 105, 116]) { // split
+        if argc != 2 { return Err(c.issue(callee.first, "split expects two arguments")) }
+        let ok = c.arg_string(scope, node.children[1], "split")?
+        let ok2 = c.arg_string(scope, node.children[2], "split")?
+        return Ok(14)
+    }
+    if c.word(tok.start, tok.end, [106, 111, 105, 110]) { // join
+        if argc != 2 { return Err(c.issue(callee.first, "join expects two arguments")) }
+        let parts = c.read_arg(scope, node.children[1], 14)?
+        if parts != 14 { return Err(c.issue(c.tree.nodes[node.children[1]].first, "join expects a []string argument")) }
+        let ok = c.arg_string(scope, node.children[2], "join")?
+        return Ok(4)
+    }
+    if c.word(tok.start, tok.end, [112, 97, 114, 115, 101, 95, 105, 110, 116]) { // parse_int
+        if argc != 1 { return Err(c.issue(callee.first, "parse_int expects one argument")) }
+        let ok = c.arg_string(scope, node.children[1], "parse_int")?
+        return Ok(result_type(1, 4))
+    }
+    if c.word(tok.start, tok.end, [105, 110, 116, 95, 116, 111, 95, 115, 116, 114, 105, 110, 103]) { // int_to_string
+        if argc != 1 { return Err(c.issue(callee.first, "int_to_string expects one argument")) }
+        let ok = c.arg_int(scope, node.children[1], "int_to_string")?
+        return Ok(4)
+    }
+    if c.word(tok.start, tok.end, [97, 98, 115]) { // abs
+        if argc != 1 { return Err(c.issue(callee.first, "abs expects one argument")) }
+        let ok = c.arg_int(scope, node.children[1], "abs")?
+        return Ok(1)
+    }
+    if c.word(tok.start, tok.end, [109, 105, 110]) { // min
+        if argc != 2 { return Err(c.issue(callee.first, "min expects two arguments")) }
+        let ok = c.arg_int(scope, node.children[1], "min")?
+        let ok2 = c.arg_int(scope, node.children[2], "min")?
+        return Ok(1)
+    }
+    if c.word(tok.start, tok.end, [109, 97, 120]) { // max
+        if argc != 2 { return Err(c.issue(callee.first, "max expects two arguments")) }
+        let ok = c.arg_int(scope, node.children[1], "max")?
+        let ok2 = c.arg_int(scope, node.children[2], "max")?
+        return Ok(1)
+    }
+    if c.word(tok.start, tok.end, [115, 113, 114, 116]) { // sqrt
+        if argc != 1 { return Err(c.issue(callee.first, "sqrt expects one argument")) }
+        let ok = c.arg_float(scope, node.children[1], "sqrt")?
+        return Ok(2)
+    }
+    if c.word(tok.start, tok.end, [102, 108, 111, 111, 114]) { // floor
+        if argc != 1 { return Err(c.issue(callee.first, "floor expects one argument")) }
+        let ok = c.arg_float(scope, node.children[1], "floor")?
+        return Ok(2)
+    }
+    if c.word(tok.start, tok.end, [99, 101, 105, 108]) { // ceil
+        if argc != 1 { return Err(c.issue(callee.first, "ceil expects one argument")) }
+        let ok = c.arg_float(scope, node.children[1], "ceil")?
+        return Ok(2)
+    }
+    if c.word(tok.start, tok.end, [112, 111, 119]) { // pow
+        if argc != 2 { return Err(c.issue(callee.first, "pow expects two arguments")) }
+        let ok = c.arg_float(scope, node.children[1], "pow")?
+        let ok2 = c.arg_float(scope, node.children[2], "pow")?
+        return Ok(2)
+    }
+    if c.word(tok.start, tok.end, [102, 105, 108, 101, 95, 101, 120, 105, 115, 116, 115]) { // file_exists
+        if argc != 1 { return Err(c.issue(callee.first, "file_exists expects one argument")) }
+        let ok = c.arg_string(scope, node.children[1], "file_exists")?
+        return Ok(3)
+    }
+    if c.word(tok.start, tok.end, [114, 101, 97, 100, 95, 116, 101, 120, 116]) { // read_text
+        if argc != 1 { return Err(c.issue(callee.first, "read_text expects one argument")) }
+        let ok = c.arg_string(scope, node.children[1], "read_text")?
+        return Ok(result_type(4, 4))
+    }
+    if c.word(tok.start, tok.end, [114, 101, 109, 111, 118, 101, 95, 102, 105, 108, 101]) { // remove_file
+        if argc != 1 { return Err(c.issue(callee.first, "remove_file expects one argument")) }
+        let ok = c.arg_string(scope, node.children[1], "remove_file")?
+        return Ok(write_result_type())
+    }
+    if c.word(tok.start, tok.end, [101, 110, 118, 95, 118, 97, 114]) { // env_var
+        if argc != 1 { return Err(c.issue(callee.first, "env_var expects one argument")) }
+        let ok = c.arg_string(scope, node.children[1], "env_var")?
+        return Ok(option_type(4))
+    }
+    if c.word(tok.start, tok.end, [101, 120, 105, 116]) { // exit
+        if argc != 1 { return Err(c.issue(callee.first, "exit expects one argument")) }
+        let ok = c.arg_int(scope, node.children[1], "exit")?
+        return Ok(0)
+    }
+    if c.word(tok.start, tok.end, [115, 111, 114, 116, 95, 105, 110, 116, 115]) { // sort_ints
+        return c.sort_call(scope, id, "sort_ints")
+    }
+    if c.word(tok.start, tok.end, [115, 111, 114, 116, 95, 115, 116, 114, 105, 110, 103, 115]) { // sort_strings
+        return c.sort_call(scope, id, "sort_strings")
+    }
+    return Err(c.issue(callee.first, "unknown function"))
 }
 
 fn (c: &Checked) root(id: int) -> int {
@@ -583,7 +802,9 @@ fn (c: &Checked) hold(scope: &mut Scope, id: int, mutable: bool) -> Result<bool,
     return Ok(true)
 }
 
-fn owning(typ: int) -> bool { return typ == 4 || is_struct(typ) || is_slice(typ) || is_option(typ) || is_result(typ) }
+fn owning(typ: int) -> bool {
+    return typ == 4 || is_struct(typ) || is_slice(typ) || is_option(typ) || is_result(typ) || is_box(typ)
+}
 
 fn (c: &Checked) read_arg(scope: &mut Scope, id: int, expected: int) -> Result<int, imports::ParseError> {
     let typ = c.expr(scope, id, expected)?
@@ -596,8 +817,38 @@ fn (c: &Checked) move_value(scope: &mut Scope, id: int, typ: int) -> Result<bool
     let index = c.root_local(&*scope, id)
     if index < 0 { return Ok(true) }
     let token = c.tree.nodes[id].first
+    let node = &c.tree.nodes[id]
     if is_reference(scope.locals[index].typ) { return Err(c.issue(token, "cannot move out of a borrowed value")) }
-    if index < scope.loop_locals { return Err(c.issue(token, "cannot move a value declared outside a repeating loop")) }
+    if is_box(scope.locals[index].typ) && typ != scope.locals[index].typ {
+        return Err(c.issue(token, "cannot move out of Box; call unbox instead"))
+    }
+    // A direct field move marks only that field, so sibling fields stay usable.
+    if node.kind == "field" {
+        let base_node = &c.tree.nodes[node.children[0]]
+        if base_node.kind == "name" && base_node.next == base_node.first + 1 {
+            let base_tok = &c.graph.input.tokens[base_node.first]
+            if c.local(&*scope, base_tok.start, base_tok.end) == index {
+                if scope.locals[index].moved { return Err(c.issue(token, "use of moved value")) }
+                let field_token = c.tree.nodes[node.children[1]].first
+                let field_name = &c.graph.input.tokens[field_token]
+                for existing in scope.locals[index].moved_fields {
+                    let moved_name = &c.graph.input.tokens[existing]
+                    if c.same_name(moved_name.start, moved_name.end, field_name.start, field_name.end) {
+                        return Err(c.issue(token, "use of moved value"))
+                    }
+                }
+                let checked = c.check_loan(&*scope, index, true, token)?
+                push(&mut scope.locals[index].moved_fields, field_token)
+                return Ok(true)
+            }
+        }
+    }
+    if scope.locals[index].depth < scope.loop_depth {
+        // Moving an outer value inside a loop is allowed when the variable is
+        // reassigned before the iteration ends; the loop end and continue
+        // check that.
+        scope.pending_move(index)
+    }
     let checked = c.check_loan(&*scope, index, true, token)?
     scope.locals[index].moved = true
     return Ok(true)
@@ -620,23 +871,171 @@ fn (c: &Checked) consume(scope: &mut Scope, id: int, expected: int) -> Result<in
     return Ok(typ)
 }
 
-fn (scope: &Scope) moved_flags() -> []bool {
-    let mut flags: []bool = []
+// pending_move records a move of an outer local for every enclosing loop that
+// could repeat without reassigning it.
+fn (scope: &mut Scope) pending_move(index: int) {
+    let mut depth = scope.locals[index].depth + 1
+    while depth <= scope.loop_depth {
+        let mut seen = false
+        let mut i = 0
+        while i < len(scope.pending_locals) {
+            if scope.pending_locals[i] == index && scope.pending_depths[i] == depth { seen = true }
+            i = i + 1
+        }
+        if !seen {
+            push(&mut scope.pending_locals, index)
+            push(&mut scope.pending_depths, depth)
+        }
+        depth = depth + 1
+    }
+}
+
+// forget_pending drops every pending move of a local after it is reassigned.
+fn (scope: &mut Scope) forget_pending(index: int) {
+    let mut locals: []int = []
+    let mut depths: []int = []
     let mut i = 0
-    while i < scope.visible {
-        push(&mut flags, scope.locals[i].moved)
+    while i < len(scope.pending_locals) {
+        if scope.pending_locals[i] != index {
+            push(&mut locals, scope.pending_locals[i])
+            push(&mut depths, scope.pending_depths[i])
+        }
         i = i + 1
     }
-    return flags
+    scope.pending_locals = locals
+    scope.pending_depths = depths
 }
 
-fn (scope: &mut Scope) restore_moves(flags: &[]bool) {
-    for index, moved in flags { scope.locals[index].moved = moved }
+// clear_pending drops pending moves for one loop level, for break and for
+// paths that leave the function.
+fn (scope: &mut Scope) clear_pending(depth: int) {
+    let mut locals: []int = []
+    let mut depths: []int = []
+    let mut i = 0
+    while i < len(scope.pending_locals) {
+        if scope.pending_depths[i] != depth {
+            push(&mut locals, scope.pending_locals[i])
+            push(&mut depths, scope.pending_depths[i])
+        }
+        i = i + 1
+    }
+    scope.pending_locals = locals
+    scope.pending_depths = depths
 }
 
-fn (scope: &mut Scope) merge_moves(flags: &[]bool) {
-    for index, moved in flags {
+// clear_all_pending drops pending moves for every loop, for paths that leave
+// the function.
+fn (scope: &mut Scope) clear_all_pending() {
+    scope.pending_locals = []
+    scope.pending_depths = []
+}
+
+// check_pending reports a value moved out of the loop at depth and never
+// reassigned on this path.
+fn (c: &Checked) check_pending(scope: &mut Scope, depth: int, token: int) -> Result<bool, imports::ParseError> {
+    let mut i = 0
+    while i < len(scope.pending_locals) {
+        if scope.pending_depths[i] == depth {
+            return Err(c.issue(token, "cannot move a value declared outside a repeating loop"))
+        }
+        i = i + 1
+    }
+    return Ok(true)
+}
+
+fn (scope: &Scope) save_state() -> MoveState {
+    let mut moved: []bool = []
+    let mut i = 0
+    while i < scope.visible {
+        push(&mut moved, scope.locals[i].moved)
+        i = i + 1
+    }
+    let mut locals: []int = []
+    let mut depths: []int = []
+    let mut j = 0
+    while j < len(scope.pending_locals) {
+        push(&mut locals, scope.pending_locals[j])
+        push(&mut depths, scope.pending_depths[j])
+        j = j + 1
+    }
+    let mut field_locals: []int = []
+    let mut field_tokens: []int = []
+    let mut k = 0
+    while k < scope.visible {
+        for token in scope.locals[k].moved_fields {
+            push(&mut field_locals, k)
+            push(&mut field_tokens, token)
+        }
+        k = k + 1
+    }
+    return MoveState {
+        moved: moved, pending_locals: locals, pending_depths: depths,
+        field_locals: field_locals, field_tokens: field_tokens,
+    }
+}
+
+fn (scope: &mut Scope) restore_state(state: &MoveState) {
+    let mut i = 0
+    while i < len(state.moved) {
+        scope.locals[i].moved = state.moved[i]
+        scope.locals[i].moved_fields = []
+        i = i + 1
+    }
+    let mut f = 0
+    while f < len(state.field_locals) {
+        let local = state.field_locals[f]
+        push(&mut scope.locals[local].moved_fields, state.field_tokens[f])
+        f = f + 1
+    }
+    let mut locals: []int = []
+    let mut depths: []int = []
+    let mut j = 0
+    while j < len(state.pending_locals) {
+        push(&mut locals, state.pending_locals[j])
+        push(&mut depths, state.pending_depths[j])
+        j = j + 1
+    }
+    scope.pending_locals = locals
+    scope.pending_depths = depths
+}
+
+fn (scope: &mut Scope) merge_state(state: &MoveState) {
+    for index, moved in state.moved {
         if moved { scope.locals[index].moved = true }
+    }
+    let mut f = 0
+    while f < len(state.field_locals) {
+        let local = state.field_locals[f]
+        let token = state.field_tokens[f]
+        let mut seen = false
+        for existing in scope.locals[local].moved_fields {
+            if existing == token { seen = true }
+        }
+        if !seen { push(&mut scope.locals[local].moved_fields, token) }
+        f = f + 1
+    }
+    let mut i = 0
+    while i < len(state.pending_locals) {
+        let index = state.pending_locals[i]
+        let depth = state.pending_depths[i]
+        let mut seen = false
+        let mut j = 0
+        while j < len(scope.pending_locals) {
+            if scope.pending_locals[j] == index && scope.pending_depths[j] == depth { seen = true }
+            j = j + 1
+        }
+        if !seen {
+            push(&mut scope.pending_locals, index)
+            push(&mut scope.pending_depths, depth)
+        }
+        i = i + 1
+    }
+}
+
+fn empty_state() -> MoveState {
+    return MoveState {
+        moved: [], pending_locals: [], pending_depths: [],
+        field_locals: [], field_tokens: [],
     }
 }
 
@@ -664,12 +1063,12 @@ fn (c: &Checked) binary(scope: &mut Scope, id: int) -> Result<int, imports::Pars
     let left = c.expr(scope, node.children[0], -1)?
     let loan_count = scope.loan_count
     if owning(left) { let held = c.hold(scope, node.children[0], false)? }
-    let mut before: []bool = []
+    let mut before = empty_state()
     let short_circuit = node.kind == "binary:&&" || node.kind == "binary:||"
-    if short_circuit { before = scope.moved_flags() }
+    if short_circuit { before = scope.save_state() }
     let right = c.expr(scope, node.children[1], -1)?
     scope.loan_count = loan_count
-    if short_circuit { scope.merge_moves(&before) }
+    if short_circuit { scope.merge_state(&before) }
     if left != right { return Err(c.issue(node.first, "binary operands have different types")) }
     if node.kind == "binary:&&" || node.kind == "binary:||" {
         if left == 3 { return Ok(3) }
@@ -750,6 +1149,7 @@ fn (c: &Checked) raw_expr(scope: &mut Scope, id: int, expected: int) -> Result<i
         let index = c.local(&*scope, tok.start, tok.end)
         if index < 0 { return Err(c.issue(node.first, "unknown local name")) }
         if scope.locals[index].moved { return Err(c.issue(node.first, "use of moved value")) }
+        if len(scope.locals[index].moved_fields) > 0 { return Err(c.issue(node.first, "use of partially moved value")) }
         let checked = c.check_loan_skip(&*scope, scope.owner(index), index, false, node.first)?
         return Ok(scope.locals[index].typ)
     }
@@ -765,6 +1165,7 @@ fn (c: &Checked) raw_expr(scope: &mut Scope, id: int, expected: int) -> Result<i
     }
     if node.kind == "unary:*" {
         let inner = c.expr(scope, node.children[0], -1)?
+        if is_box(inner) { return Ok(box_payload(inner)) }
         if !is_reference(inner) { return Err(c.issue(node.first, "dereference requires a reference")) }
         return Ok(dereference(inner))
     }
@@ -786,8 +1187,31 @@ fn (c: &Checked) raw_expr(scope: &mut Scope, id: int, expected: int) -> Result<i
     }
     if node.kind == "struct_literal" { return c.struct_literal(scope, id) }
     if node.kind == "field" {
-        let base = c.expr(scope, node.children[0], -1)?
-        return c.field_type(base, node.children[1])
+        let base_id = node.children[0]
+        let base_node = &c.tree.nodes[base_id]
+        let mut base_type = 0
+        let mut checked_local = false
+        if base_node.kind == "name" && base_node.next == base_node.first + 1 {
+            let base_tok = &c.graph.input.tokens[base_node.first]
+            let index = c.local(&*scope, base_tok.start, base_tok.end)
+            if index >= 0 {
+                if scope.locals[index].moved { return Err(c.issue(base_node.first, "use of moved value")) }
+                let checked = c.check_loan_skip(&*scope, scope.owner(index), index, false, base_node.first)?
+                base_type = scope.locals[index].typ
+                scope.types[base_id] = base_type
+                let field_token = c.tree.nodes[node.children[1]].first
+                let field_name = &c.graph.input.tokens[field_token]
+                for existing in scope.locals[index].moved_fields {
+                    let moved_name = &c.graph.input.tokens[existing]
+                    if c.same_name(moved_name.start, moved_name.end, field_name.start, field_name.end) {
+                        return Err(c.issue(node.first, "use of moved value"))
+                    }
+                }
+                checked_local = true
+            }
+        }
+        if !checked_local { base_type = c.expr(scope, base_id, -1)? }
+        return c.field_type(base_type, node.children[1])
     }
     if node.kind == "match_expression" { return c.check_match(scope, id, expected, false) }
     if node.kind == "slice_literal" { return c.slice_literal(scope, id, expected) }
@@ -841,8 +1265,8 @@ fn (c: &Checked) check_match(scope: &mut Scope, id: int, expected: int, moving: 
     let mut saw_err = false
     let mut all_return = true
     let mut value_type = expected
-    let before = scope.moved_flags()
-    let mut merged: []bool = []
+    let before = scope.save_state()
+    let mut merged = empty_state()
     let mut has_continuation = false
     let mut i = 1
     while i < len(node.children) {
@@ -864,7 +1288,7 @@ fn (c: &Checked) check_match(scope: &mut Scope, id: int, expected: int, moving: 
         if variant == first_variant { saw_ok = true }
         else { saw_err = true }
         let visible = scope.visible
-        scope.restore_moves(&before)
+        scope.restore_state(&before)
         if pattern.children[1] >= 0 {
             let mut payload = option_payload(subject)
             if !optional { payload = result_variant_type(subject, variant) }
@@ -886,8 +1310,8 @@ fn (c: &Checked) check_match(scope: &mut Scope, id: int, expected: int, moving: 
         scope.visible = visible
         all_return = all_return && returns
         if is_expression || !c.exits_block(arm.children[1]) {
-            if has_continuation { scope.merge_moves(&merged) }
-            merged = scope.moved_flags()
+            if has_continuation { scope.merge_state(&merged) }
+            merged = scope.save_state()
             has_continuation = true
         }
         i = i + 1
@@ -896,7 +1320,7 @@ fn (c: &Checked) check_match(scope: &mut Scope, id: int, expected: int, moving: 
         if optional { return Err(c.issue(node.first, "match must cover both Some and None")) }
         return Err(c.issue(node.first, "match must cover both Ok and Err"))
     }
-    if has_continuation { scope.restore_moves(&merged) }
+    if has_continuation { scope.restore_state(&merged) }
     if is_expression { return Ok(value_type) }
     if all_return { return Ok(-2) }
     return Ok(0)
@@ -1004,21 +1428,39 @@ fn (c: &Checked) assign(scope: &mut Scope, id: int) -> Result<bool, imports::Par
     if index >= 0 {
         let checked = c.check_loan(&*scope, index, true, node.next)?
         scope.locals[index].moved = false
+        scope.locals[index].moved_fields = []
+        scope.forget_pending(index)
     } else {
         let root = c.root_local(&*scope, target)
         if root >= 0 && scope.locals[root].moved { return Err(c.issue(node.first, "use of moved value")) }
+        // Assigning a field reinitializes it after a partial move.
+        if root >= 0 && c.tree.nodes[target].kind == "field" {
+            let base_node = &c.tree.nodes[c.tree.nodes[target].children[0]]
+            if base_node.kind == "name" {
+                let field_token = c.tree.nodes[c.tree.nodes[target].children[1]].first
+                let field_name = &c.graph.input.tokens[field_token]
+                let mut kept: []int = []
+                for existing in scope.locals[root].moved_fields {
+                    let moved_name = &c.graph.input.tokens[existing]
+                    if !c.same_name(moved_name.start, moved_name.end, field_name.start, field_name.end) {
+                        push(&mut kept, existing)
+                    }
+                }
+                scope.locals[root].moved_fields = kept
+            }
+        }
     }
     return Ok(false)
 }
 
 fn (c: &Checked) for_stmt(scope: &mut Scope, id: int) -> Result<bool, imports::ParseError> {
     let node = &c.tree.nodes[id]
-    let loop_locals = scope.loop_locals
-    scope.loop_locals = scope.visible
+    scope.loop_depth = scope.loop_depth + 1
+    let depth = scope.loop_depth
     let iter = dereference(c.expr(scope, node.children[2], -1)?)
     if !is_slice(iter) { return Err(c.issue(node.first, "for expects a slice")) }
     let visible = scope.visible
-    let before = scope.moved_flags()
+    let before = scope.save_state()
     let loan_count = scope.loan_count
     let held = c.hold(scope, node.children[2], false)?
     if node.children[0] >= 0 {
@@ -1028,13 +1470,13 @@ fn (c: &Checked) for_stmt(scope: &mut Scope, id: int) -> Result<bool, imports::P
     let mut value_type = elem
     if elem == 4 || is_struct(elem) { value_type = reference(elem, false) }
     let value_bound = c.define_node(scope, node.children[1], value_type, false)?
-    scope.loop_depth = scope.loop_depth + 1
     let done = c.block(scope, node.children[3])?
+    let checked = c.check_pending(scope, depth, node.first)?
     scope.loop_depth = scope.loop_depth - 1
     scope.visible = visible
     scope.loan_count = loan_count
-    scope.loop_locals = loop_locals
-    scope.merge_moves(&before)
+    scope.merge_state(&before)
+    scope.clear_pending(depth)
     return Ok(false)
 }
 
@@ -1065,32 +1507,66 @@ fn (c: &Checked) stmt(scope: &mut Scope, id: int) -> Result<bool, imports::Parse
             }
         }
         if actual != scope.return_type { return Err(c.issue(node.first, "return type mismatch")) }
+        scope.clear_all_pending()
         return Ok(true)
+    }
+    if node.kind == "if_let" {
+        let pattern = &c.tree.nodes[node.children[0]]
+        let subject = c.consume(scope, node.children[1], -1)?
+        let optional = is_option(subject)
+        if !is_result(subject) && !optional {
+            return Err(c.issue(node.first, "if let expects an Option or Result value"))
+        }
+        let variant = c.variant(pattern.children[0])
+        let mut payload = 0
+        if optional {
+            if variant != 3 || pattern.children[1] < 0 {
+                return Err(c.issue(pattern.first, "expected Some(binding)"))
+            }
+            payload = option_payload(subject)
+        } else {
+            if (variant != 1 && variant != 2) || pattern.children[1] < 0 {
+                return Err(c.issue(pattern.first, "expected Ok(binding) or Err(binding)"))
+            }
+            payload = result_variant_type(subject, variant)
+        }
+        let before = scope.save_state()
+        let visible = scope.visible
+        let bound = c.define_node(scope, pattern.children[1], payload, false)?
+        let then_returns = c.block(scope, node.children[2])?
+        let then_state = scope.save_state()
+        scope.visible = visible
+        scope.restore_state(&before)
+        let mut else_returns = false
+        if node.children[3] >= 0 { else_returns = c.stmt(scope, node.children[3])? }
+        if c.exits_block(node.children[3]) { scope.restore_state(&then_state) }
+        else if !c.exits_block(node.children[2]) { scope.merge_state(&then_state) }
+        return Ok(then_returns && else_returns)
     }
     if node.kind == "if" {
         let cond = c.expr(scope, node.children[1], 3)?
         if cond != 3 { return Err(c.issue(node.first, "if condition must be bool")) }
-        let before = scope.moved_flags()
+        let before = scope.save_state()
         let then_returns = c.block(scope, node.children[2])?
-        let then_moves = scope.moved_flags()
-        scope.restore_moves(&before)
+        let then_moves = scope.save_state()
+        scope.restore_state(&before)
         let mut else_returns = false
         if node.children[3] >= 0 { else_returns = c.stmt(scope, node.children[3])? }
-        if c.exits_block(node.children[3]) { scope.restore_moves(&then_moves) }
-        else if !c.exits_block(node.children[2]) { scope.merge_moves(&then_moves) }
+        if c.exits_block(node.children[3]) { scope.restore_state(&then_moves) }
+        else if !c.exits_block(node.children[2]) { scope.merge_state(&then_moves) }
         return Ok(then_returns && else_returns)
     }
     if node.kind == "while" {
-        let loop_locals = scope.loop_locals
-        scope.loop_locals = scope.visible
+        scope.loop_depth = scope.loop_depth + 1
+        let depth = scope.loop_depth
         let cond = c.expr(scope, node.children[0], 3)?
         if cond != 3 { return Err(c.issue(node.first, "while condition must be bool")) }
-        let before = scope.moved_flags()
-        scope.loop_depth = scope.loop_depth + 1
+        let before = scope.save_state()
         let done = c.block(scope, node.children[1])?
+        let checked = c.check_pending(scope, depth, node.first)?
         scope.loop_depth = scope.loop_depth - 1
-        scope.loop_locals = loop_locals
-        scope.merge_moves(&before)
+        scope.merge_state(&before)
+        scope.clear_pending(depth)
         return Ok(false)
     }
     if node.kind == "for" { return c.for_stmt(scope, id) }
@@ -1100,6 +1576,15 @@ fn (c: &Checked) stmt(scope: &mut Scope, id: int) -> Result<bool, imports::Parse
     }
     if node.kind == "break" || node.kind == "continue" {
         if scope.loop_depth == 0 { return Err(c.issue(node.first, "loop control outside a loop")) }
+        let depth = scope.loop_depth
+        if node.kind == "break" {
+            // Leaving the loop ends the iteration; pending moves stay moved
+            // for the code after the loop but no longer block the back edge.
+            scope.clear_pending(depth)
+        } else {
+            let checked = c.check_pending(scope, depth, node.first)?
+            scope.clear_pending(depth)
+        }
         return Ok(false)
     }
     return Err(c.issue(node.first, "statement is outside the bootstrap subset"))
@@ -1110,6 +1595,9 @@ fn (c: &Checked) exits_block(id: int) -> bool {
     let node = &c.tree.nodes[id]
     if node.kind == "return" || node.kind == "break" || node.kind == "continue" { return true }
     if node.kind == "if" {
+        return c.exits_block(node.children[2]) && c.exits_block(node.children[3])
+    }
+    if node.kind == "if_let" {
         return c.exits_block(node.children[2]) && c.exits_block(node.children[3])
     }
     if node.kind == "block" {
@@ -1162,7 +1650,8 @@ fn (c: &Checked) check() -> Result<[]int, imports::ParseError> {
     for _ in c.tree.nodes { push(&mut types, 0) }
     let mut scope = Scope {
         locals: [], visible: 0, loop_depth: 0, return_type: 0, types: types,
-        name_uses: c.local_name_uses(), loans: [], loan_count: 0, block_end: 0, loop_locals: 0, elided_local: -1,
+        name_uses: c.local_name_uses(), loans: [], loan_count: 0, block_end: 0, elided_local: -1,
+        pending_locals: [], pending_depths: [],
     }
     let mut i = 0
     for header_index, header in c.headers {
@@ -1171,6 +1660,9 @@ fn (c: &Checked) check() -> Result<[]int, imports::ParseError> {
         i = i + 1
         let start = c.tree.nodes[root].first
         scope.visible = 0
+        scope.loop_depth = 0
+        scope.pending_locals = []
+        scope.pending_depths = []
         scope.return_type = c.type_at(header.return_type_token)?
         scope.elided_local = c.elided_param_index(header_index)?
         if header.method {
@@ -1203,6 +1695,7 @@ fn (c: &Checked) check() -> Result<[]int, imports::ParseError> {
 }
 
 fn layout_ready(typ: int, available: &[]bool) -> bool {
+    if is_box(typ) { return true }
     if is_option(typ) { return layout_ready(option_payload(typ), available) }
     if is_result(typ) {
         return layout_ready(result_variant_type(typ, 1), available) && layout_ready(result_variant_type(typ, 2), available)

@@ -240,7 +240,7 @@ fn main(args: []string) -> int {
     }
     let cmd = args[0] + ""
     if cmd == "version" || cmd == "--version" || cmd == "-V" {
-        println("GoRs 1.0.0-alpha.4")
+        println("GoRs 1.0.0-beta.1")
         return 0
     }
     if cmd == "help" || cmd == "-h" || cmd == "--help" {

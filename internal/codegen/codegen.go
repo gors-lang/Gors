@@ -61,6 +61,20 @@ func __gors_max(a, b int64) int64 {
     return b
 }
 
+func __gors_replace(s, from, to string) string {
+    if from == "" {
+        return s
+    }
+    return strings.ReplaceAll(s, from, to)
+}
+
+func __gors_split(s, sep string) []string {
+    if sep == "" {
+        return []string{s}
+    }
+    return strings.Split(s, sep)
+}
+
 func __gors_file_exists(path string) bool {
     _, err := os.Stat(path)
     return err == nil
@@ -944,9 +958,9 @@ func (g *gen) call(ex *ast.Call) string {
 		case "to_lower":
 			return "strings.ToLower(" + g.expr(ex.Args[0]) + ")"
 		case "replace":
-			return "strings.ReplaceAll(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ", " + g.expr(ex.Args[2]) + ")"
+			return "__gors_replace(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ", " + g.expr(ex.Args[2]) + ")"
 		case "split":
-			return "strings.Split(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
+			return "__gors_split(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
 		case "join":
 			return "strings.Join(" + g.expr(ex.Args[0]) + ", " + g.expr(ex.Args[1]) + ")"
 		case "parse_int":

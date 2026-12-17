@@ -56,6 +56,17 @@ type borrowChecker struct {
 	loopEnd    map[*ast.WhileStmt]int
 	forEnd     map[*ast.ForStmt]int
 	loopOwners []map[*varState]bool
+	// loopPending records, for each enclosing loop, values declared outside
+	// that loop which were moved on the current path and not reassigned yet,
+	// keyed by the position of the move.
+	loopPending []map[string]token.Pos
+}
+
+// checkState is a snapshot of the ownership state at one program point.
+type checkState struct {
+	moved   map[string]moveState
+	loans   []*loan
+	pending []map[string]token.Pos
 }
 
 func (b *borrowChecker) errf(code string, pos token.Pos, format string, args ...any) {
@@ -401,6 +412,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 		if whole {
 			v.moved = false
 			v.paths = nil
+			b.forgetPending(root)
 		} else if !wasMoved && v.moved {
 			b.errf("E200", st.Target.Pos(), "use of moved value %q", root)
 		}
@@ -414,22 +426,24 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 			b.at(st.X)
 			b.checkExpr(st.X, true)
 		}
+		// Returning leaves every enclosing loop, so nothing is pending.
+		b.clearAllPending()
 
 	case *ast.IfStmt:
 		b.at(st.Cond)
 		b.checkExpr(st.Cond, false)
-		beforeMoved, beforeLoans := b.snapshot()
+		before := b.snapshot()
 
 		b.checkBlock(st.Then)
-		thenMoved, thenLoans := b.snapshot()
+		then := b.snapshot()
 
-		b.restore(beforeMoved, beforeLoans)
+		b.restore(before)
 		if st.Else != nil {
 			b.checkStmt(st.Else)
 		}
-		elseMoved, elseLoans := b.snapshot()
+		other := b.snapshot()
 
-		b.joinBranches(st.Then, st.Else, thenMoved, elseMoved, thenLoans, elseLoans)
+		b.joinBranches(st.Then, st.Else, then, other)
 
 	case *ast.WhileStmt:
 		owners := map[*varState]bool{}
@@ -439,7 +453,11 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 			}
 		}
 		b.loopOwners = append(b.loopOwners, owners)
-		defer func() { b.loopOwners = b.loopOwners[:len(b.loopOwners)-1] }()
+		b.loopPending = append(b.loopPending, map[string]token.Pos{})
+		defer func() {
+			b.loopOwners = b.loopOwners[:len(b.loopOwners)-1]
+			b.loopPending = b.loopPending[:len(b.loopPending)-1]
+		}()
 		for _, l := range b.loans {
 			if l.end >= b.seqOf[st.Cond] && l.end < b.loopEnd[st] {
 				l.end = b.loopEnd[st]
@@ -447,12 +465,15 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 		}
 		b.at(st.Cond)
 		b.checkExpr(st.Cond, false)
-		beforeMoved, beforeLoans := b.snapshot()
+		before := b.snapshot()
 		b.checkBlock(st.Body)
-		bodyMoved, _ := b.snapshot()
+		b.checkPendingMoves()
+		body := b.snapshot()
 		// The body may run zero times or many times: keep the union of
-		// pre-loop loans and pre-loop moved flags.
-		b.restore(mergeMoved(beforeMoved, bodyMoved), beforeLoans)
+		// pre-loop and body states, but restore the pre-loop loans.
+		merged := mergeStates(before, body)
+		merged.loans = before.loans
+		b.restore(merged)
 
 	case *ast.ForStmt:
 		owners := map[*varState]bool{}
@@ -462,7 +483,11 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 			}
 		}
 		b.loopOwners = append(b.loopOwners, owners)
-		defer func() { b.loopOwners = b.loopOwners[:len(b.loopOwners)-1] }()
+		b.loopPending = append(b.loopPending, map[string]token.Pos{})
+		defer func() {
+			b.loopOwners = b.loopOwners[:len(b.loopOwners)-1]
+			b.loopPending = b.loopPending[:len(b.loopPending)-1]
+		}()
 
 		endSeq := b.forEnd[st]
 		for _, l := range b.loans {
@@ -473,7 +498,7 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 		b.at(st.Iter)
 		b.checkExpr(st.Iter, false)
 
-		beforeMoved, beforeLoans := b.snapshot()
+		before := b.snapshot()
 
 		if root, ok := rootIdent(st.Iter); ok {
 			b.loans = append(b.loans, &loan{root: root, end: endSeq, pos: st.At})
@@ -492,63 +517,66 @@ func (b *borrowChecker) checkStmt(s ast.Stmt) {
 			b.checkStmt(s)
 		}
 		b.popScope()
+		b.checkPendingMoves()
 
-		bodyMoved, _ := b.snapshot()
-		b.restore(mergeMoved(beforeMoved, bodyMoved), beforeLoans)
+		body := b.snapshot()
+		merged := mergeStates(before, body)
+		merged.loans = before.loans
+		b.restore(merged)
 
-	case *ast.BreakStmt, *ast.ContinueStmt:
+	case *ast.BreakStmt:
+		// Leaving the loop ends the iteration, so a value moved out stays
+		// moved for the code after the loop and nothing is pending here.
+		b.clearPendingMoves()
+
+	case *ast.ContinueStmt:
+		// The next iteration would read the value, so anything moved and not
+		// reassigned on this path is an error.
+		b.checkPendingMoves()
 
 	case *ast.IfLetStmt:
 		b.at(st.Value)
 		b.checkMatchSubject(st.Value)
-		before, loans := b.snapshot()
+		before := b.snapshot()
 		bound := b.info.IfLetTypes[st]
 		b.checkBlockWithName(st.Then, st.Name, bound)
-		then, thenLoans := b.snapshot()
-		b.restore(before, loans)
+		then := b.snapshot()
+		b.restore(before)
 		if st.Else != nil {
 			b.checkStmt(st.Else)
 		}
-		other, otherLoans := b.snapshot()
-		b.joinBranches(st.Then, st.Else, then, other, thenLoans, otherLoans)
+		other := b.snapshot()
+		b.joinBranches(st.Then, st.Else, then, other)
 
 	case *ast.MatchStmt:
 		b.at(st.Value)
 		b.checkMatchSubject(st.Value)
-		before, loans := b.snapshot()
-		merged := map[string]moveState{}
-		var mergedLoans []*loan
+		before := b.snapshot()
+		var merged checkState
 		for _, arm := range st.Arms {
-			b.restore(before, loans)
+			b.restore(before)
 			b.checkMatchArm(arm, false)
 			if ast.ExitsBlock(arm.Body) {
 				continue
 			}
-			moved, ls := b.snapshot()
-			merged = mergeMoved(merged, moved)
-			mergedLoans = mergeLoans(mergedLoans, ls)
+			merged = mergeStates(merged, b.snapshot())
 		}
-		b.restore(merged, mergedLoans)
+		b.restore(merged)
 
 	case *ast.Block:
 		b.checkBlock(st)
 	}
 }
 
-func (b *borrowChecker) joinBranches(then, other ast.Stmt, thenMoved, otherMoved map[string]moveState, thenLoans, otherLoans []*loan) {
+func (b *borrowChecker) joinBranches(then, other ast.Stmt, thenState, otherState checkState) {
 	if ast.ExitsBlock(other) {
-		b.restore(thenMoved, thenLoans)
+		b.restore(thenState)
 		return
 	}
 	if !ast.ExitsBlock(then) {
-		for name, state := range thenMoved {
-			if state.moved {
-				otherMoved[name] = state
-			}
-		}
-		otherLoans = mergeLoans(thenLoans, otherLoans)
+		otherState = mergeStates(thenState, otherState)
 	}
-	b.restore(otherMoved, otherLoans)
+	b.restore(otherState)
 }
 
 // checkBlockWithName checks a block with one extra binding in scope.
@@ -661,7 +689,7 @@ func mergeMoved(before, after map[string]moveState) map[string]moveState {
 	return out
 }
 
-func (b *borrowChecker) snapshot() (map[string]moveState, []*loan) {
+func (b *borrowChecker) snapshot() checkState {
 	moved := map[string]moveState{}
 	for _, sc := range b.scopes {
 		for name, st := range sc {
@@ -670,23 +698,72 @@ func (b *borrowChecker) snapshot() (map[string]moveState, []*loan) {
 	}
 	loans := make([]*loan, len(b.loans))
 	copy(loans, b.loans)
-	return moved, loans
+	return checkState{moved: moved, loans: loans, pending: clonePending(b.loopPending)}
 }
 
-func (b *borrowChecker) restore(moved map[string]moveState, loans []*loan) {
+func (b *borrowChecker) restore(s checkState) {
 	for _, sc := range b.scopes {
 		for name, st := range sc {
-			if m, ok := moved[name]; ok {
+			if m, ok := s.moved[name]; ok {
 				st.moved = m.moved
 				st.movedAt = m.pos
 				st.paths = clonePaths(m.paths)
 			}
 		}
 	}
-	if loans != nil {
-		b.loans = make([]*loan, len(loans))
-		copy(b.loans, loans)
+	if s.loans != nil {
+		b.loans = make([]*loan, len(s.loans))
+		copy(b.loans, s.loans)
 	}
+	if s.pending != nil {
+		b.loopPending = clonePending(s.pending)
+	}
+}
+
+func clonePending(pending []map[string]token.Pos) []map[string]token.Pos {
+	if pending == nil {
+		return nil
+	}
+	out := make([]map[string]token.Pos, len(pending))
+	for i, set := range pending {
+		cp := make(map[string]token.Pos, len(set))
+		for name, pos := range set {
+			cp[name] = pos
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+// mergeStates unions two states that both reach the next statement: a value
+// moved, or a loop move still waiting for reassignment, on either path counts
+// on the merged path.
+func mergeStates(a, c checkState) checkState {
+	out := checkState{moved: mergeMoved(a.moved, c.moved), loans: mergeLoans(a.loans, c.loans)}
+	n := len(a.pending)
+	if len(c.pending) > n {
+		n = len(c.pending)
+	}
+	if n > 0 {
+		out.pending = make([]map[string]token.Pos, n)
+		for i := 0; i < n; i++ {
+			set := map[string]token.Pos{}
+			if i < len(a.pending) {
+				for name, pos := range a.pending[i] {
+					set[name] = pos
+				}
+			}
+			if i < len(c.pending) {
+				for name, pos := range c.pending[i] {
+					if _, ok := set[name]; !ok {
+						set[name] = pos
+					}
+				}
+			}
+			out.pending[i] = set
+		}
+	}
+	return out
 }
 
 func mergeLoans(a, c []*loan) []*loan {
@@ -816,17 +893,14 @@ func (b *borrowChecker) checkExpr(e ast.Expr, moveCtx bool) {
 	case *ast.MatchExpr:
 		b.at(ex.Value)
 		b.checkMatchSubject(ex.Value)
-		before, loans := b.snapshot()
-		merged := map[string]moveState{}
-		var mergedLoans []*loan
+		before := b.snapshot()
+		var merged checkState
 		for _, arm := range ex.Arms {
-			b.restore(before, loans)
+			b.restore(before)
 			b.checkMatchArm(arm, moveCtx)
-			moved, ls := b.snapshot()
-			merged = mergeMoved(merged, moved)
-			mergedLoans = mergeLoans(mergedLoans, ls)
+			merged = mergeStates(merged, b.snapshot())
 		}
-		b.restore(merged, mergedLoans)
+		b.restore(merged)
 	}
 }
 
@@ -1029,6 +1103,12 @@ func (b *borrowChecker) checkFieldBase(e ast.Expr) {
 	b.checkExpr(e, false)
 }
 
+// isFieldPrefix reports whether prefix names a field path that contains path,
+// such as "a.b" for "a.b.c".
+func isFieldPrefix(prefix, path string) bool {
+	return len(prefix) < len(path) && path[len(prefix)] == '.' && path[:len(prefix)] == prefix
+}
+
 // fieldPath renders the place a field expression names, such as "node.left".
 func fieldPath(e ast.Expr) (string, bool) {
 	switch ex := e.(type) {
@@ -1056,8 +1136,15 @@ func (b *borrowChecker) readField(key string, pos token.Pos) {
 	if st == nil {
 		return
 	}
-	if st.moved || st.paths[key] {
+	if st.moved {
 		b.errf("E200", pos, "use of moved value %q", key)
+		return
+	}
+	for p := range st.paths {
+		if p == key || isFieldPrefix(p, key) || isFieldPrefix(key, p) {
+			b.errf("E200", pos, "use of moved value %q", key)
+			return
+		}
 	}
 }
 
@@ -1081,12 +1168,15 @@ func (b *borrowChecker) moveField(key string, pos token.Pos) {
 		b.errf("E200", pos, "use of moved value %q", root)
 		return
 	}
-	for _, owners := range b.loopOwners {
-		if owners[st] {
-			b.errf("E212", pos, "cannot move %q declared outside a repeating loop", root)
+	// Moving a field again, a parent of a moved field, or a field of a moved
+	// one would transfer the same value twice.
+	for p := range st.paths {
+		if p == key || isFieldPrefix(p, key) || isFieldPrefix(key, p) {
+			b.errf("E200", pos, "use of moved value %q", key)
 			return
 		}
 	}
+	b.pendingMove(st, root, pos)
 	if st.paths == nil {
 		st.paths = map[string]bool{}
 	}
@@ -1103,7 +1193,8 @@ func (b *borrowChecker) moveThroughBox(base ast.Expr, pos token.Pos) bool {
 	return false
 }
 
-func (b *borrowChecker) moveOut(name string, pos token.Pos) {	st := b.lookup(name)
+func (b *borrowChecker) moveOut(name string, pos token.Pos) {
+	st := b.lookup(name)
 	if st == nil {
 		return
 	}
@@ -1115,19 +1206,73 @@ func (b *borrowChecker) moveOut(name string, pos token.Pos) {	st := b.lookup(nam
 		b.errf("E200", pos, "use of moved value %q", name)
 		return
 	}
+	if len(st.paths) > 0 {
+		b.errf("E200", pos, "use of partially moved value %q", name)
+		return
+	}
 	if l := b.activeLoan(name, false); l != nil {
 		b.errf("E203", pos, "cannot move %q while it is borrowed", name)
 		return
 	}
-	for _, owners := range b.loopOwners {
-		if owners[st] {
-			b.errf("E212", pos, "cannot move %q declared outside a repeating loop", name)
-			return
-		}
-	}
+	// Moving an outer value inside a loop is allowed when the variable is
+	// reassigned before the iteration ends; that is checked at the end of the
+	// body and on continue.
+	b.pendingMove(st, name, pos)
 	st.moved = true
 	st.movedAt = pos
 	st.paths = nil
+}
+
+// pendingMove records a move of an outer value for every enclosing loop whose
+// iteration could repeat without reassigning it. A move inside a nested loop
+// is pending for both loops: breaking out of the inner one does not end the
+// outer iteration.
+func (b *borrowChecker) pendingMove(st *varState, name string, pos token.Pos) {
+	for i, owners := range b.loopOwners {
+		if !owners[st] {
+			continue
+		}
+		if _, seen := b.loopPending[i][name]; !seen {
+			b.loopPending[i][name] = pos
+		}
+	}
+}
+
+// checkPendingMoves reports values moved out of the enclosing loop and never
+// reassigned on this path.
+func (b *borrowChecker) checkPendingMoves() {
+	if len(b.loopPending) == 0 {
+		return
+	}
+	top := b.loopPending[len(b.loopPending)-1]
+	for name, pos := range top {
+		b.errf("E212", pos, "cannot move %q declared outside a repeating loop", name)
+		b.forgetPending(name)
+	}
+	b.loopPending[len(b.loopPending)-1] = map[string]token.Pos{}
+}
+
+func (b *borrowChecker) clearPendingMoves() {
+	if len(b.loopPending) == 0 {
+		return
+	}
+	b.loopPending[len(b.loopPending)-1] = map[string]token.Pos{}
+}
+
+// clearAllPending drops pending moves for every loop, for paths that leave
+// the function.
+func (b *borrowChecker) clearAllPending() {
+	for i := range b.loopPending {
+		b.loopPending[i] = map[string]token.Pos{}
+	}
+}
+
+// forgetPending records that st was reassigned, so a move earlier in the
+// iteration no longer blocks the loop back edge.
+func (b *borrowChecker) forgetPending(name string) {
+	for _, set := range b.loopPending {
+		delete(set, name)
+	}
 }
 
 func (b *borrowChecker) newBorrow(addr *ast.AddrOf, borrower string) {

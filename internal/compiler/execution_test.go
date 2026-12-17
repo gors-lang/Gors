@@ -160,6 +160,31 @@ func TestBackendExecution(t *testing.T) {
  fn consume(ok: bool) -> string { match choose(ok) { Err(e) => { return e }, Ok(v) => { return v } } }
  fn main() { println(consume(true)); println(consume(false)) }`, "yes\nno\n", false},
 		{"match wildcard binding", `fn main() { match Some("drop") { Some(_) => {}, None => {} }; let r: Result<string,string> = Err("drop"); match r { Ok(_) => {}, Err(_) => {} } }`, "", false},
+		{"loop over a boxed list", `struct Node { value: int, next: Option<Box<Node>> }
+fn cons(head: Option<Box<Node>>, value: int) -> Option<Box<Node>> {
+	return Some(box(Node { value: value, next: head }));
+}
+fn total(head: Option<Box<Node>>) -> int {
+	let mut sum = 0;
+	let mut cur = head;
+	while true {
+		match cur {
+			Some(node) => {
+				let owned = unbox(node);
+				sum = sum + owned.value;
+				cur = owned.next;
+			},
+			None => { break },
+		}
+	}
+	return sum;
+}
+fn main() {
+	let empty: Option<Box<Node>> = None;
+	let list = cons(cons(cons(empty, 1), 2), 3);
+	println(total(list));
+	println(total(None));
+}`, "6\n0\n", false},
 		{"match by reference", `fn describe(o: &Option<string>) -> string {
 	match o {
 		Some(s) => { return "value: " + *s },
@@ -233,6 +258,13 @@ fn main() {
 	sort_strings(&mut names);
 	println(names[0], names[1]);
 }`, "hi\nABC abc\ntrue true true\na+b+c\n3 one|two|three\n43\nerror: not an integer\n7!\n4 2 9\n3 2 3 32\n1 2 3\napple pear\n", false},
+		{"stdlib empty separator", `fn main() {
+	let parts = split("abc", "");
+	println(len(parts), parts[0]);
+	println(replace("abc", "", "x"));
+	let empty: []string = [];
+	println(join(empty, ","), len(split("", ",")));
+}`, "1 abc\nabc\n 1\n", false},
 		{"box recursive list", `struct Node { value: int, next: Option<Box<Node>> }
 fn cons(head: Option<Box<Node>>, value: int) -> Option<Box<Node>> {
 	return Some(box(Node { value: value, next: head }));

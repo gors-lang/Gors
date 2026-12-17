@@ -429,7 +429,7 @@ func TestBootstrapSemanticChecker(t *testing.T) {
 					}
 				})
 			}
-			for _, name := range []string{"hello", "fib", "loop", "for_loop", "break_continue", "subslice"} {
+			for _, name := range []string{"hello", "fib", "loop", "for_loop", "break_continue", "subslice", "option", "result", "memory"} {
 				t.Run(name, func(t *testing.T) {
 					path := filepath.Join("..", "..", "examples", name+".gors")
 					if got := runBootstrapTool(t, bin, path, 0); got != "" {

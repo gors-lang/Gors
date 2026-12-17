@@ -1,7 +1,36 @@
 # Changelog
 
-## Unreleased
+## 1.0.0-beta.1
 
+- The bootstrap compiler supports `if let` on `Option` and `Result` values,
+  including `else` and `else if` branches, so every bundled example now
+  compiles and runs through the bootstrap C emitter.
+- The bootstrap compiler supports `Box<T>`: `box(value)`, `unbox(cell)`, `*cell`,
+  field access through a box, and `Option<Box<T>>`/`Result<Box<T>, E>` payloads,
+  so recursive lists and trees compile and run through the C emitter. Moving a
+  value out of a box is an error, as in the main compiler.
+- Partial moves track individual fields in the bootstrap compiler, so sibling
+  fields of a struct can both be consumed; moving the same field twice or using
+  a partially moved value as a whole is an error. The main compiler now rejects
+  the same cases instead of miscompiling a second move of one field.
+- The bootstrap compiler now ships the standard-library builtins: `trim`,
+  `contains`, `starts_with`, `ends_with`, `to_upper`, `to_lower`, `replace`,
+  `split`, `join`, `parse_int`, `int_to_string`, `abs`, `min`, `max`, `sqrt`,
+  `floor`, `ceil`, `pow`, `file_exists`, `read_text`, `remove_file`, `env_var`,
+  `exit`, `sort_ints`, and `sort_strings`. They borrow their arguments, and a
+  user declaration with the same name wins, as in the main compiler.
+- The bootstrap compiler allows a loop to move an outer value when the variable
+  is reassigned on every path before the iteration ends. Pending moves are
+  merged across `if` and `match` arms and tracked per loop level, so a
+  conditional reassignment, a `continue`, or a move inside a nested loop that
+  escapes by `break` still reports the loop-move error. Its `for` loop now
+  counts as a loop for `break` and `continue`.
+- A loop may move an owning value declared outside it when the variable is
+  reassigned before the iteration ends, so a `Box` chain can be walked in a
+  `while` loop instead of only by recursion. A `break` or `return` before the
+  reassignment is allowed; a `continue` is not. The reassignment must happen on
+  every path that reaches the next iteration: a conditional reassignment or one
+  inside a nested loop still reports `E212`.
 - `match` and `if let` borrow their subject when it is a reference, so a
   function can inspect an `Option` or `Result` it does not own. Bindings become
   references into the subject (`match o { Some(s) => *s }` with `o: &Option<string>`).

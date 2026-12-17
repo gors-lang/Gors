@@ -33,7 +33,15 @@ func TestV01Rejects(t *testing.T) {
 		{"two mutable args", `fn f(a:&mut int,b:&mut int){} fn main(){let mut x=1;f(&mut x,&mut x)}`, "E204"},
 		{"shared and mutable args", `fn f(a:&int,b:&mut int){} fn main(){let mut x=1;f(&x,&mut x)}`, "E204"},
 		{"reborrow args", `fn f(a:&mut int,b:&mut int){} fn main(){let mut x=1;let r=&mut x;f(r,r)}`, "E204"},
+		{"move same field twice", `struct N { s: string } fn main(){ let a = N { s: "x" }; let s = a.s; let t = a.s; println(s, t) }`, "E200"},
+		{"move partially moved struct", `struct N { s: string, n: int } fn take(a: N){} fn main(){ let a = N { s: "x", n: 1 }; let s = a.s; take(a); println(s) }`, "E200"},
+		{"read parent of moved field", `struct Inner { s: string } struct N { inner: Inner } fn take(i: Inner){} fn main(){ let a = N { inner: Inner { s: "x" } }; take(a.inner); println(a.inner.s) }`, "E200"},
 		{"loop move", `fn take(s:string){} fn main(){let s="x";let mut i=0;while i<2 {take(s);i=i+1}}`, "E212"},
+		{"loop reassign one branch", `fn take(s:string){} fn main(){let mut s="x";let mut i=0;while i<2 {take(s);if i==1 {s="y"};i=i+1}}`, "E212"},
+		{"loop continue before reassign", `fn take(s:string){} fn main(){let mut s="x";let mut i=0;while i<2 {take(s);if i==0 {continue};s="y";i=i+1}}`, "E212"},
+		{"nested loop move outer", `fn take(s:string){} fn main(){let mut s="x";let mut i=0;while i<2 {let mut j=0;while j<2 {take(s);break};i=i+1}}`, "E212"},
+		{"for loop reassign one branch", `fn take(s:string){} fn main(){let mut s="x";for x in [1,2] {take(s);if x==1 {s="y"}}}`, "E212"},
+		{"loop move in condition", `fn take(s:string)->bool{return true} fn main(){let s="x";while take(s) {}}`, "E212"},
 		{"loop backedge borrow", `fn main(){let mut x=1;let r=&x;let mut i=0;while i<2 {println(r);x=2;i=i+1}}`, "E206"},
 		{"if let merge", `fn take(s:string){} fn main(){let s="x";if let Some(x)=Some(1){take(s)} else {println(s)};println(s)}`, "E200"},
 		{"missing return", `fn f(x:bool)->int{if x{return 1}} fn main(){}`, "E118"},
@@ -97,6 +105,12 @@ func TestV01AcceptsBorrows(t *testing.T) {
 		`fn f(a:&int,b:&int){} fn main(){let x=1;f(&x,&x)}`,
 		`fn f(a:&mut int){} fn main(){let mut x=1;f(&mut x);f(&mut x)}`,
 		`fn take(s:string){} fn main(){let mut i=0;while i<2{let s="local";take(s);i=i+1}}`,
+		`fn take(s:string){} fn main(){let mut s="x";let mut i=0;while i<2{take(s);s="y";i=i+1};println(s)}`,
+		`fn take(s:string){} fn main(){let mut s="x";let mut i=0;while i<2{take(s);if i==1{break};s="y";i=i+1}}`,
+		`fn take(s:string){} fn main(){let mut s="x";for x in [1,2]{take(s);s="y"};println(s)}`,
+		`fn take(s:string){} fn first(s:string)->int{while true{take(s);return 1};return 0} fn main(){}`,
+		`struct N { s: string, t: string } fn main(){ let a = N { s: "x", t: "y" }; let s = a.s; let t = a.t; println(s, t) }`,
+		`struct N { s: string, n: int } fn main(){ let a = N { s: "x", n: 1 }; let s = a.s; let n = a.n; println(s, n) }`,
 	}
 	for i, src := range cases {
 		for _, be := range []compiler.Backend{compiler.BackendC, compiler.BackendGo} {

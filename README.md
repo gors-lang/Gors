@@ -1,7 +1,7 @@
 # GoRs
 
 [![CI](https://github.com/gors-lang/Gors/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gors-lang/Gors/actions/workflows/ci.yml)
-[![Prerelease v1.0.0-alpha.5](https://img.shields.io/badge/release-v1.0.0--alpha.5-df9f1d)](https://github.com/gors-lang/Gors/releases/tag/v1.0.0-alpha.5)
+[![Beta v1.0.0-beta.1](https://img.shields.io/badge/release-v1.0.0--beta.1-df9f1d)](https://github.com/gors-lang/Gors/releases/tag/v1.0.0-beta.1)
 
 GoRs is an experimental compiled language that pairs a small, Go-inspired syntax with Rust-inspired ownership and borrowing. It targets C23 and Go. The bootstrap compiler, written in GoRs, can now compile its own sources through C23 and reproduce the same generated C in the next stage.
 
@@ -13,10 +13,10 @@ Download and extract the archive for your platform. To compile programs with the
 
 | Platform | Download | Run from the extracted directory |
 | --- | --- | --- |
-| Windows amd64 | [ZIP](https://github.com/gors-lang/Gors/releases/download/v1.0.0-alpha.5/gors-1.0.0-alpha.5-windows-amd64.zip) | `.\gors.exe run examples/hello.gors --backend c` |
-| Linux amd64 | [TAR.GZ](https://github.com/gors-lang/Gors/releases/download/v1.0.0-alpha.5/gors-1.0.0-alpha.5-linux-amd64.tar.gz) | `./gors run examples/hello.gors --backend c` |
+| Windows amd64 | [ZIP](https://github.com/gors-lang/Gors/releases/download/v1.0.0-beta.1/gors-1.0.0-beta.1-windows-amd64.zip) | `.\gors.exe run examples/hello.gors --backend c` |
+| Linux amd64 | [TAR.GZ](https://github.com/gors-lang/Gors/releases/download/v1.0.0-beta.1/gors-1.0.0-beta.1-linux-amd64.tar.gz) | `./gors run examples/hello.gors --backend c` |
 
-The program prints `hello from GoRs`. [SHA-256 checksums](https://github.com/gors-lang/Gors/releases/download/v1.0.0-alpha.5/SHA256SUMS)
+The program prints `hello from GoRs`. [SHA-256 checksums](https://github.com/gors-lang/Gors/releases/download/v1.0.0-beta.1/SHA256SUMS)
 
 ## What the language looks like
 
@@ -72,11 +72,11 @@ fn main() {
 | Compiler | Current scope |
 | --- | --- |
 | `gors`, written in Go | C23 and Go backends, file modules, structs and methods, `Option`, `Result`, and ownership checks |
-| `gors-bootstrap`, written in GoRs | A self-hosting lexer, parser, type checker, and C23 emitter. Its subset includes file modules, structs, methods, slices, references, `Option`, `Result`, and `?` |
+| `gors-bootstrap`, written in GoRs | A self-hosting lexer, parser, type checker, and C23 emitter. Its subset includes file modules, structs, methods, slices, references, `Option`, `Result`, `if let`, `?`, `Box`, and the standard-library builtins |
 
-The bootstrap compiler can build its own sources and the bundled examples listed below with GCC. Import paths are normalized lexically. The bootstrap supports shared and mutable local references, returned references with lifetime elision, mutable reference arguments, and by-value struct and slice payloads in `Option` and `Result`. On the development branch it also emits C23 for decimal `float` literals, arithmetic, comparisons, and `[]float`. It checks moves and borrow conflicts at the level of the root binding, including across call arguments and while a local reference is live. [Bootstrap sources](bootstrap/)
+The bootstrap compiler can build its own sources and the bundled examples listed below with GCC. Import paths are normalized lexically. The bootstrap supports shared and mutable local references, returned references with lifetime elision, mutable reference arguments, and by-value struct and slice payloads in `Option` and `Result`. It emits C23 for decimal `float` literals, arithmetic, comparisons, and `[]float`. It checks moves and borrow conflicts at the level of the root binding, including across call arguments and while a local reference is live, and allows a loop to move an outer value when the variable is reassigned before the iteration ends, matching the main compiler. [Bootstrap sources](bootstrap/)
 
-The bootstrap is a seed for self-hosting, not a second full implementation: nested patterns, `Box`, and the standard-library builtins live in the Go compiler only, and the bootstrap sources do not use them. The Go compiler is the reference for the language.
+The bootstrap is a seed for self-hosting, not a second full implementation: nested patterns, pattern guards, and project manifests live in the Go compiler only, and the bootstrap sources do not use them. The Go compiler is the reference for the language.
 
 ## Reproduce the self-build
 

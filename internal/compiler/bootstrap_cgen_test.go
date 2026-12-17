@@ -282,6 +282,126 @@ func TestBootstrapCEmitter(t *testing.T) {
 			"", "gors: index 1 out of bounds (len 1)\n", 1, []string{"one"}},
 		{"string slice bounds", write("string slice bounds", `fn main() { println("ab"[:3]) }`),
 			"", "gors: slice bounds out of range [0:3] (len 2)\n", 1, nil},
+		{"loop move reassigned", write("loop move reassigned", `
+			fn take(s: string) {}
+			fn main() {
+				let mut s = "a";
+				let mut i = 0;
+				while i < 2 {
+					take(s);
+					s = "b";
+					i = i + 1
+				}
+				println(s);
+				let mut t = "c";
+				let mut j = 0;
+				while true {
+					take(t);
+					if j == 1 { break }
+					t = "d";
+					j = j + 1
+				}
+				println("done")
+			}
+		`), "b\ndone\n", "", 0, nil},
+		{"box recursive list", write("box recursive list", `
+			struct Node { value: int, next: Option<Box<Node>> }
+			fn cons(head: Option<Box<Node>>, value: int) -> Option<Box<Node>> {
+				return Some(box(Node { value: value, next: head }));
+			}
+			fn sum(head: Option<Box<Node>>) -> int {
+				match head {
+					Some(node) => {
+						let owned = unbox(node);
+						return owned.value + sum(owned.next);
+					},
+					None => { return 0 },
+				}
+			}
+			fn main() {
+				let empty: Option<Box<Node>> = None;
+				let three = cons(cons(cons(empty, 1), 2), 3);
+				println(sum(three));
+				let leaf = box(41);
+				println(*leaf + 1);
+				println(unbox(leaf));
+			}
+		`), "6\n42\n41\n", "", 0, nil},
+		{"box tree and partial moves", write("box tree and partial moves", `
+			struct Tree { label: string, left: Option<Box<Tree>>, right: Option<Box<Tree>> }
+			fn leaf(label: string) -> Box<Tree> { return box(Tree { label: label, left: None, right: None }); }
+			fn node(label: string, left: Option<Box<Tree>>, right: Option<Box<Tree>>) -> Box<Tree> {
+				return box(Tree { label: label, left: left, right: right });
+			}
+			fn size(t: Box<Tree>) -> int {
+				let owned = unbox(t);
+				let mut total = 1;
+				match owned.left {
+					Some(l) => { total = total + size(l) },
+					None => {},
+				};
+				match owned.right {
+					Some(r) => { total = total + size(r) },
+					None => {},
+				};
+				return total;
+			}
+			fn main() {
+				let a = node("root", Some(leaf("a")), Some(leaf("b")));
+				println(size(a));
+				let b = box(Tree { label: "solo", left: None, right: None });
+				println(b.label);
+			}
+		`), "3\nsolo\n", "", 0, nil},
+		{"if let option and result", write("if let option and result", `
+			fn find(x: int) -> Option<int> { if x > 0 { return Some(x * 2) }; return None }
+			fn parse(s: string) -> Result<int, string> {
+				if s == "" { return Err("empty input") }
+				return Ok(1)
+			}
+			fn first(head: Option<string>) -> string {
+				if let Some(v) = head { return v }
+				return "none"
+			}
+			fn main() {
+				let a = find(5);
+				if let Some(v) = a { println(v) } else { println("none") }
+				let b = find(-1);
+				if let Some(v) = b { println(v) } else { println("none") }
+				let c = parse("x");
+				if let Ok(v) = c { println(v) } else if true { println("other") }
+				let d = parse("");
+				if let Err(e) = d { println(e) } else { println("ok") }
+				println(first(Some("yes")), first(None));
+			}
+		`), "10\nnone\n1\nempty input\nyes none\n", "", 0, nil},
+		{"stdlib builtins", write("stdlib builtins", `
+			fn main() {
+				println(trim("  hi  "));
+				println(to_upper("abc"), to_lower("ABC"));
+				println(contains("hello", "ell"), starts_with("hello", "he"), ends_with("hello", "lo"));
+				println(replace("a-b-c", "-", "+"));
+				let parts = split("one,two,three", ",");
+				println(len(parts), join(parts, "|"));
+				match parse_int("42") {
+					Ok(n) => { println(n + 1) },
+					Err(e) => { println("error", e) },
+				};
+				match parse_int("x") {
+					Ok(n) => { println(n) },
+					Err(e) => { println("error:", e) },
+				};
+				println(int_to_string(7) + "!");
+				println(abs(-4), min(2, 9), max(2, 9));
+				println(sqrt(9.0), floor(2.9), ceil(2.1), pow(2.0, 5.0));
+				let mut xs = [3, 1, 2];
+				sort_ints(&mut xs);
+				println(xs[0], xs[1], xs[2]);
+				let mut names = ["pear", "apple"];
+				sort_strings(&mut names);
+				println(names[0], names[1]);
+			}
+		`), "hi\nABC abc\ntrue true true\na+b+c\n3 one|two|three\n43\nerror: not an integer\n7!\n4 2 9\n3 2 3 32\n1 2 3\napple pear\n", "", 0, nil},
 	}
 	bad := []struct{ name, path, message string }{
 		{"type error", write("type error", "fn main() { let x: bool = 1 }"), "initializer type mismatch"},
@@ -320,6 +440,22 @@ func TestBootstrapCEmitter(t *testing.T) {
 		{"move during call borrow", checkedFixture("move during call borrow", "E203", `fn f(a: &[]int, b: []int) {} fn main() { let xs = [1]; f(&xs, xs) }`), "conflicting borrows in call"},
 		{"nested read during mutable call borrow", checkedFixture("nested read during mutable call borrow", "E202", `fn f(a: &mut []int, n: int) {} fn main() { let mut xs = [1]; f(&mut xs, len(xs)) }`), "conflicting borrows in call"},
 		{"move across loop back edge", checkedFixture("move across loop back edge", "E212", `fn take(xs: []int) {} fn demo(flag: bool) { let xs = [1]; while flag { take(xs) } } fn main() {}`), "outside a repeating loop"},
+		{"loop move without reassignment", checkedFixture("loop move without reassignment", "E212", `fn take(s: string) {} fn main() { let mut s = "x"; let mut i = 0; while i < 2 { take(s); i = i + 1 } }`), "outside a repeating loop"},
+		{"loop move reassigned on one branch", checkedFixture("loop move reassigned on one branch", "E212", `fn take(s: string) {} fn main() { let mut s = "x"; let mut i = 0; while i < 2 { take(s); if i == 1 { s = "y" }; i = i + 1 } }`), "outside a repeating loop"},
+		{"loop move continue before reassignment", checkedFixture("loop move continue before reassignment", "E212", `fn take(s: string) {} fn main() { let mut s = "x"; let mut i = 0; while i < 2 { take(s); if i == 0 { continue }; s = "y"; i = i + 1 } }`), "outside a repeating loop"},
+		{"nested loop move outer value", checkedFixture("nested loop move outer value", "E212", `fn take(s: string) {} fn main() { let mut s = "x"; let mut i = 0; while i < 2 { let mut j = 0; while j < 2 { take(s); break }; i = i + 1 } }`), "outside a repeating loop"},
+		{"loop move in condition", checkedFixture("loop move in condition", "E212", `fn take(s: string) -> bool { return true } fn main() { let s = "x"; while take(s) {} }`), "outside a repeating loop"},
+		{"move out of box", checkedFixture("move out of box", "E208", `struct N { s: string } fn main() { let b = box(N { s: "x" }); let s = *b; println(s) }`), "cannot move out of Box"},
+		{"move out of box field", checkedFixture("move out of box field", "E208", `struct N { s: string } fn main() { let b = box(N { s: "x" }); let s = b.s; println(s) }`), "cannot move out of Box"},
+		{"move same field twice", checkedFixture("move same field twice", "E200", `struct N { s: string } fn main() { let a = N { s: "x" }; let s = a.s; let t = a.s; println(s, t) }`), "use of moved value"},
+		{"move partially moved struct", checkedFixture("move partially moved struct", "E200", `struct N { s: string, n: int } fn take(a: N) {} fn main() { let a = N { s: "x", n: 1 }; let s = a.s; take(a); println(s) }`), "use of partially moved value"},
+		{"box reference payload", checkedFixture("box reference payload", "E211", `fn main() { let x = 1; let b = box(&x); println(*b) }`), "Box payload must be a scalar, struct, or slice"},
+		{"if let non variant", write("if let non variant", `fn main() { if let Some(v) = 1 { println(v) } }`), "if let expects an Option or Result value"},
+		{"if let wrong option variant", write("if let wrong option variant", `fn main() { let a: Option<int> = Some(1); if let None(v) = a { println(v) } }`), "expected Some(binding)"},
+		{"stdlib wrong argument type", write("stdlib wrong argument type", `fn main() { println(trim(1)) }`), "trim expects a string argument"},
+		{"stdlib wrong arity", write("stdlib wrong arity", `fn main() { println(min(1)) }`), "min expects two arguments"},
+		{"sort expects mutable slice", write("sort expects mutable slice", `fn main() { let xs = [1]; sort_ints(&mut xs) }`), "assignment to immutable name"},
+		{"sort wrong slice type", write("sort wrong slice type", `fn main() { let mut xs = [1]; sort_strings(&mut xs) }`), "sort_strings expects &mut slice"},
 		{"loop may not reinitialize", checkedFixture("loop may not reinitialize", "E200", `fn take(xs: []int) {} fn demo(flag: bool) { let mut xs = [1]; take(xs); while flag { xs = [2]; break }; println(len(xs)) } fn main() {}`), "use of moved value"},
 		{"mutation during slice iteration", checkedFixture("mutation during slice iteration", "E204", `fn main() { let mut xs = [1]; for n in xs { push(&mut xs, n) } }`), "conflicting borrows"},
 		{"conflicting receiver borrow", checkedFixture("conflicting receiver borrow", "E205", `struct A { x: int } fn (p: &mut A) f(q: &A) {} fn main() { let mut a = A { x: 1 }; a.f(&a) }`), "conflicting borrows in call"},

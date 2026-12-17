@@ -3,7 +3,7 @@
 [English](README.md)
 
 [![CI](https://github.com/gors-lang/Gors/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gors-lang/Gors/actions/workflows/ci.yml)
-[![Предварительный релиз v1.0.0-alpha.4](https://img.shields.io/badge/release-v1.0.0--alpha.4-df9f1d)](https://github.com/gors-lang/Gors/releases/tag/v1.0.0-alpha.4)
+[![Бета v1.0.0-beta.1](https://img.shields.io/badge/release-v1.0.0--beta.1-df9f1d)](https://github.com/gors-lang/Gors/releases/tag/v1.0.0-beta.1)
 
 GoRs — компилируемый язык с простым синтаксисом и статической проверкой
 владения и заимствований. Основной компилятор генерирует C23 или Go.
@@ -19,10 +19,10 @@ GoRs — компилируемый язык с простым синтакси�
 
 | Платформа | Скачать | Запустить из распакованного архива |
 | --- | --- | --- |
-| Windows amd64 | [ZIP](https://github.com/gors-lang/Gors/releases/download/v1.0.0-alpha.4/gors-1.0.0-alpha.4-windows-amd64.zip) | `.\gors.exe run examples/hello.gors --backend c` |
-| Linux amd64 | [TAR.GZ](https://github.com/gors-lang/Gors/releases/download/v1.0.0-alpha.4/gors-1.0.0-alpha.4-linux-amd64.tar.gz) | `./gors run examples/hello.gors --backend c` |
+| Windows amd64 | [ZIP](https://github.com/gors-lang/Gors/releases/download/v1.0.0-beta.1/gors-1.0.0-beta.1-windows-amd64.zip) | `.\gors.exe run examples/hello.gors --backend c` |
+| Linux amd64 | [TAR.GZ](https://github.com/gors-lang/Gors/releases/download/v1.0.0-beta.1/gors-1.0.0-beta.1-linux-amd64.tar.gz) | `./gors run examples/hello.gors --backend c` |
 
-Программа напечатает `hello from GoRs`. [Контрольные суммы SHA-256](https://github.com/gors-lang/Gors/releases/download/v1.0.0-alpha.4/SHA256SUMS)
+Программа напечатает `hello from GoRs`. [Контрольные суммы SHA-256](https://github.com/gors-lang/Gors/releases/download/v1.0.0-beta.1/SHA256SUMS)
 
 ```rust
 fn main() {
@@ -36,9 +36,9 @@ fn main() {
 | Компонент | Что уже работает |
 | --- | --- |
 | Основной компилятор (Go) | Бэкенды C23 и Go, файловые модули, структуры и методы, проверка владения и заимствований |
-| [Bootstrap-компилятор](#архивы-100-alpha4) (GoRs) | Самосборка через C23, команды `build` и `run`, файловые модули, структуры, методы, слайсы, ссылки, `Option`, `Result` и `?` |
+| [Bootstrap-компилятор](#архивы-100-beta1) (GoRs) | Самосборка через C23, команды `build` и `run`, файловые модули, структуры, методы, слайсы, ссылки, `Option`, `Result`, `if let`, `?`, `Box` и стандартная библиотека |
 
-Полная проверка владения и времён жизни пока остаётся в основном компиляторе.
+Bootstrap проверяет перемещения, займы и циклы на уровне корневой переменной и поддерживает частичные перемещения полей; вложенные паттерны, guard'ы и манифесты проектов пока остаются в основном компиляторе.
 
 ## Модули и match
 
@@ -166,9 +166,10 @@ gors run bootstrap/sema/main.gors --backend c -- examples/fib.gors
 и индексов, области видимости и изменяемость переменных.
 
 При успехе команда завершается с кодом 0. Ошибку она печатает в stderr
-с номером строки и столбца и возвращает код 1. Структуры, методы, импорты,
-`Option` и ссылки пока вне проверяемого подмножества. Проверка
-переносов владения и времён жизни остаётся в основном компиляторе.
+с номером строки и столбца и возвращает код 1. Поддерживаются структуры,
+методы, импорты, `Option`, `Result`, `if let`, `?`, `Box`, слайсы, ссылки
+и проверка владения, включая перемещение внешнего значения в цикле с
+переприсваиванием.
 
 ### Генератор C на GoRs
 
@@ -181,11 +182,11 @@ gors run bootstrap/sema/main.gors --backend c -- examples/fib.gors
 через `for`. Для `let mut` доступны присваивание по индексу и
 `push(&mut xs, value)`. Срезы `[]int` и `[]bool` создают независимую копию.
 
-Bootstrap также поддерживает `Result<T, E>` для этих типов, конструкторы
-`Ok` и `Err` с известным типом результата и исчерпывающий `match` в
-инструкциях и выражениях. Вложенные `Result`, `Option` и оператор `?`
-пока вне этого подмножества. `read_bytes(path)` возвращает
-`Result<[]int, string>` и читает файл целиком в двоичном режиме.
+Bootstrap также поддерживает структуры, методы, ссылки, `Option`, `Result`,
+`if let`, оператор `?`, `Box<T>`, частичные перемещения полей и все
+стандартные билтины (`trim`, `split`, `parse_int`, `sort_ints` и другие).
+`read_bytes(path)` возвращает `Result<[]int, string>` и читает файл целиком
+в двоичном режиме.
 
 ```sh
 gors build bootstrap/cgen/main.gors --backend c -o gors-bootstrap
@@ -487,7 +488,7 @@ help: Borrow the value with & instead of transferring ownership, or create a new
 Выход за границы в обоих бэкендах завершает процесс с кодом 1 и сообщением
 `gors: index N out of bounds (len M)` в stderr.
 
-### Архивы 1.0.0-alpha.4
+### Архивы 1.0.0-beta.1
 
 ```sh
 go run ./tools/package -out dist
@@ -495,7 +496,7 @@ go run ./tools/package -out dist
 
 Создаются архивы для Linux amd64 и Windows amd64 с бинарником `gors`,
 проверенным `gors-bootstrap.c`, исходниками bootstrap, примерами и документацией. Контрольные суммы
-записываются в `SHA256SUMS`. `gors --version` печатает `GoRs 1.0.0-alpha.4`.
+записываются в `SHA256SUMS`. `gors --version` печатает `GoRs 1.0.0-beta.1`.
 
 Из распакованного архива GCC может собрать bootstrap-компилятор без Go.
 Следующая команда повторяет генерацию C, а `cmp` сверяет результат:
