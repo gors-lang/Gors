@@ -60,7 +60,7 @@ func __gors_native_c(source, output, cc, opt string, args []string) int64 {
     if opt != "" {
         ccArgs = append(ccArgs, opt)
     }
-    ccArgs = append(ccArgs, input, "-o", binary)
+    ccArgs = append(ccArgs, input, "-o", binary, "-lm")
     if status := __gors_native_process(cc, ccArgs...); status != 0 {
         return status
     }
