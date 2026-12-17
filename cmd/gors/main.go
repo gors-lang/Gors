@@ -273,7 +273,7 @@ func compileC(o options, src, dir, bin string) error {
 		fmt.Fprintln(os.Stderr, err)
 		return err
 	}
-	cmd := exec.Command(cc, o.opt, "-std=c23", "-o", bin, cFile)
+	cmd := exec.Command(cc, o.opt, "-std=c23", "-o", bin, cFile, "-lm")
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	return cmd.Run()

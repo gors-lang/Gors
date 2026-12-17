@@ -2,6 +2,9 @@
 
 ## 1.0.0-beta.1
 
+- The main and bootstrap C toolchains pass `-lm` when linking, so programs
+  using `sqrt`, `floor`, `ceil`, or `pow` link on Linux even without
+  optimization.
 - The bootstrap compiler supports `if let` on `Option` and `Result` values,
   including `else` and `else if` branches, so every bundled example now
   compiles and runs through the bootstrap C emitter.
